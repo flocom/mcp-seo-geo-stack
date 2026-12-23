@@ -21,7 +21,7 @@ WORKDIR /opt/mux
 COPY services/mux/package.json services/mux/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && npm cache clean --force
-COPY services/mux/mux.mjs ./
+COPY services/mux/mux.mjs services/mux/accounts.mjs ./
 WORKDIR /app
 
 COPY --chmod=755 services/common/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -36,4 +36,5 @@ CMD ["node", "/opt/mux/mux.mjs", \
      "--port", "8000", \
      "--path", "/gsc-bing/mcp", \
      "--health", "/gsc-bing/healthz", \
+     "--router", "gsc", \
      "--", "node", "/app/node_modules/search-console-mcp/dist/index.js"]

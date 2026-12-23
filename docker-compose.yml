@@ -49,6 +49,8 @@ services:
       <<: *access
       # Sessions MCP ouvertes au plus par serveur MCP (la plus ancienne inactive est fermée au-delà).
       GATE_MAX_SESSIONS: ${GATE_MAX_SESSIONS:-100}
+      # Secondes d'attente d'un serveur MCP qui redémarre, avant de répondre 502.
+      GATE_UPSTREAM_WAIT: ${GATE_UPSTREAM_WAIT:-30}
     volumes:
       - seo-data:/data:ro
     networks: [mcp, backend]
@@ -67,8 +69,10 @@ services:
     environment: &mux
       # Processus serveur MCP partagés par toutes les sessions (voir services/mux/mux.mjs).
       MUX_BACKENDS: ${MUX_BACKENDS:-2}
+      # Avec plusieurs comptes Google ou clés Bing : un processus par compte utilisé, au plus celui-ci.
+      MUX_MAX_PROFILES: ${MUX_MAX_PROFILES:-6}
       MUX_MAX_SESSIONS: ${MUX_MAX_SESSIONS:-200}
-      MUX_SESSION_IDLE_MS: ${MUX_SESSION_IDLE_MS:-1800000}
+      MUX_SESSION_IDLE_MS: ${MUX_SESSION_IDLE_MS:-0}
       MUX_REQUEST_TIMEOUT_MS: ${MUX_REQUEST_TIMEOUT_MS:-300000}
       MUX_DEBUG: ${MUX_DEBUG:-0}
     volumes:
@@ -136,5 +140,5 @@ networks:
     driver: bridge
 
 volumes:
-  # Client OAuth Google, refresh token, clé Bing. Jamais dans git ni dans les images.
+  # Client OAuth Google, refresh tokens, clés Bing. Jamais dans git ni dans les images.
   seo-data:

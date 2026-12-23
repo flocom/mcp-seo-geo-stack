@@ -15,7 +15,10 @@
 #   - both MCP servers answer initialize + tools/list over Streamable HTTP, through the gate, and really
 #     use the stored credentials (Bing API -> InvalidApiKey, Google -> invalid_client
 #     because the test credentials are fake);
-#   - a change made in /setup restarts the MCP services automatically;
+#   - a change made in /setup restarts the MCP services automatically, and MCP sessions survive it;
+#   - with a second Google account and a second Bing key, every tool takes `account` and the list
+#     tools query all the accounts (the fake accounts are rejected by Google and Bing: each one's
+#     error is expected in the merged answer);
 #   - secrets are 0600 in the volume, read-only for MCP services, absent from images
 #     and from the logs.
 set -euo pipefail
@@ -33,6 +36,7 @@ JWT=$(token "$ACCESS_DIR" owner@example.com --exp 3600)
 ACCESS=(-H "Cf-Access-Jwt-Assertion: $JWT")
 GATE=http://127.0.0.1:18003
 FAKE_REFRESH="1//fake-refresh-token-e2e"
+FAKE_REFRESH_2="1//second-refresh-token-e2e"
 JAR="$(mktemp)"
 passed=0
 
@@ -54,6 +58,17 @@ wait_http() { # url timeout
 }
 
 restarts() { docker inspect -f '{{.RestartCount}}' "$(cid "$1")"; }
+
+wait_restarted() { # previous restart counts of gsc-bing and ga4
+  for _ in $(seq 1 60); do
+    [[ "$(restarts gsc-bing)" -gt "$1" && "$(restarts ga4)" -gt "$2" ]] && break
+    sleep 1
+  done
+  [[ "$(restarts gsc-bing)" -gt "$1" ]] || fail "gsc-bing was not restarted"
+  [[ "$(restarts ga4)" -gt "$2" ]] || fail "ga4 was not restarted"
+  wait_http http://127.0.0.1:18001/gsc-bing/healthz 90 || fail "gsc-bing did not come back"
+  wait_http http://127.0.0.1:18002/ga4/healthz 120 || fail "ga4 did not come back"
+}
 
 post() { # path form...
   local path=$1; shift
@@ -199,19 +214,98 @@ ok "gate refuses: no token, forged header, foreign key, wrong audience, user oth
 ok "MCP servers reachable only through the gate (not on the tunnel network)"
 
 echo "== Automatic restart after a change in /setup"
+mcp_post() { # path json [curl args...]
+  curl -fsS -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" "${ACCESS[@]}" --data "$2" "${@:3}" "$GATE$1"
+}
+mcp_open() { # path: opens an MCP session through the gate, prints its id
+  local sid
+  sid=$(mcp_post "$1" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0.0"}}}' -D - -o /dev/null \
+    | tr -d '\r' | awk 'tolower($1) == "mcp-session-id:" {print $2}')
+  [[ -n "$sid" ]] || return 1
+  mcp_post "$1" '{"jsonrpc":"2.0","method":"notifications/initialized"}' -o /dev/null -H "Mcp-Session-Id: $sid"
+  echo "$sid"
+}
+mcp_tools() { # path session: prints the tools/list response
+  mcp_post "$1" '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' -H "Mcp-Session-Id: $2"
+}
+sid_g=$(mcp_open /gsc-bing/mcp) || fail "gsc-bing: cannot open a session"
+sid_a=$(mcp_open /ga4/mcp) || fail "ga4: cannot open a session"
 before_g=$(restarts gsc-bing); before_a=$(restarts ga4)
 loc=$(post /setup/bing --data-urlencode "delete=1")
 [[ "$loc" == *"msg="* ]] || fail "delete Bing key: $(urldecode "$loc")"
-for _ in $(seq 1 60); do
-  [[ "$(restarts gsc-bing)" -gt "$before_g" && "$(restarts ga4)" -gt "$before_a" ]] && break
-  sleep 1
-done
-[[ "$(restarts gsc-bing)" -gt "$before_g" ]] || fail "gsc-bing was not restarted"
-[[ "$(restarts ga4)" -gt "$before_a" ]] || fail "ga4 was not restarted"
-wait_http http://127.0.0.1:18001/gsc-bing/healthz 90 || fail "gsc-bing did not come back"
-wait_http http://127.0.0.1:18002/ga4/healthz 120 || fail "ga4 did not come back"
+wait_restarted "$before_g" "$before_a"
 node tests/mcp-smoke.mjs "$GATE/gsc-bing/mcp" 20 > /dev/null || fail "gsc-bing after restart"
 ok "services restarted and serve again after the change"
+grep -q '"sites_list"' <<< "$(mcp_tools /gsc-bing/mcp "$sid_g")" || fail "gsc-bing: session from before the restart is lost"
+grep -q '"run_report"' <<< "$(mcp_tools /ga4/mcp "$sid_a")" || fail "ga4: session from before the restart is lost"
+ok "MCP sessions opened before the restart still work"
+
+echo "== Several Google accounts and Bing keys"
+check_account_param() { # path label...: every tool has an optional `account` listing all the labels
+  # (or only the Google ones, for tools that never use Bing, such as AdSense)
+  local path=$1 sid out; shift
+  sid=$(mcp_open "$path") && out=$(mcp_tools "$path" "$sid") || return 1
+  python3 -c '
+import json, sys
+msgs = [json.loads(l[5:]) for l in sys.stdin if l.startswith("data:") and l[5:].strip()]
+tools = next(m for m in msgs if m.get("id") == 2)["result"]["tools"]
+labels = set(sys.argv[1:])
+google = {label for label in labels if "@" in label}
+bad = []
+for t in tools:
+    s = t["inputSchema"]
+    a = s.get("properties", {}).get("account", {})
+    if a.get("type") != "string" or set(a.get("enum", [])) not in ([labels] if t["name"] == "sites_list" else [labels, google]) or "account" in s.get("required", []):
+        bad.append(t["name"])
+sys.exit(f"account parameter missing or wrong on: {bad}" if bad or not tools else 0)' "$@" <<< "$out"
+}
+before_g=$(restarts gsc-bing); before_a=$(restarts ga4)
+"${DC[@]}" exec -T setup python - <<PY
+import hashlib, json, os, sys
+sys.path.insert(0, "/app")
+import app
+email, key = "client@example.com", "E2ESECONDKEY9876543210"
+gid, bid = (hashlib.sha256(v.encode()).hexdigest()[:12] for v in (email, key))
+gfile, bfile = f"google/accounts/{gid}.json", f"bing_keys/{bid}"
+put = lambda name, text: app._write_secret(os.path.join(app.DATA_DIR, name), text)
+put(gfile, json.dumps({
+    "type": "authorized_user",
+    "client_id": "123-e2e.apps.googleusercontent.com",
+    "client_secret": "GOCSPX-e2e",
+    "refresh_token": "$FAKE_REFRESH_2",
+}))
+put("bing_api_key", "E2EFAKEKEY0123456789")
+put(bfile, key)
+cfg = app.load_setup()
+cfg.update(extra_google_accounts=[{"id": gid, "email": email, "granted_scopes": app.SCOPES, "connected_at": "2026-01-01 00:00 UTC"}],
+           bing_label="Bing 1", extra_bing_keys=[{"id": bid, "label": "Client X"}])
+app.save_setup(cfg)
+put("accounts.json", json.dumps({
+    "google": [{"id": "primary", "label": "owner@example.com", "file": "google/authorized_user.json"},
+               {"id": gid, "label": email, "file": gfile}],
+    "bing": [{"id": "primary", "label": "Bing 1", "file": "bing_api_key"},
+             {"id": bid, "label": "Client X", "file": bfile}],
+}))
+app.bump_version()
+PY
+wait_restarted "$before_g" "$before_a"
+grep -q "client@example.com" <<< "$(curl -fsS "${ACCESS[@]}" http://127.0.0.1:18080/setup)" || fail "/setup does not list the second Google account"
+ok "second Google account and second Bing key linked, services restarted"
+check_account_param /gsc-bing/mcp owner@example.com client@example.com "Bing 1" "Client X" || fail "gsc-bing: account parameter"
+check_account_param /ga4/mcp owner@example.com client@example.com || fail "ga4: account parameter"
+ok "every tool takes an optional account, listing the linked accounts"
+both() { printf '^(?=[\\s\\S]*%s)(?=[\\s\\S]*%s)(?=[\\s\\S]*(?:%s))' "$@"; } # regex: the 3 patterns, in any order
+google_error='invalid_client|invalid_grant|unauthorized'
+TOOL_CALL='{"name":"sites_list","arguments":{"engine":"google"}}' TOOL_EXPECT=$(both owner@example.com client@example.com "$google_error") \
+  node tests/mcp-smoke.mjs "$GATE/gsc-bing/mcp" 20 sites_list || fail "sites_list does not cover both Google accounts"
+TOOL_CALL='{"name":"sites_list","arguments":{"engine":"bing"}}' TOOL_EXPECT=$(both "Bing 1" "Client X" 'InvalidApiKey|Bing API error') \
+  node tests/mcp-smoke.mjs "$GATE/gsc-bing/mcp" 20 || fail "sites_list does not cover both Bing keys"
+TOOL_CALL='{"name":"get_account_summaries","arguments":{}}' TOOL_EXPECT=$(both owner@example.com client@example.com "$google_error") \
+  node tests/mcp-smoke.mjs "$GATE/ga4/mcp" 8 || fail "get_account_summaries does not cover both Google accounts"
+ok "sites_list and get_account_summaries query and merge every account"
+TOOL_CALL='{"name":"sites_list","arguments":{"engine":"google","account":"client@example.com"}}' TOOL_EXPECT="$google_error" \
+  node tests/mcp-smoke.mjs "$GATE/gsc-bing/mcp" 20 || fail "sites_list with an explicit account"
+ok "a call with an explicit account goes through"
 
 echo "== No secrets in images or logs"
 for svc in setup gate gsc-bing ga4; do
@@ -222,8 +316,8 @@ done
 ok "images contain no credentials"
 logs=$("${DC[@]}" logs --no-color setup gate gsc-bing ga4)
 grep -qF "$JWT" <<< "$logs" && fail "Access JWT found in logs"
-grep -q "$FAKE_REFRESH" <<< "$logs" && fail "refresh token found in logs"
-grep -q "E2EFAKEKEY0123456789" <<< "$logs" && fail "Bing key found in logs"
+grep -qF -e "$FAKE_REFRESH" -e "$FAKE_REFRESH_2" <<< "$logs" && fail "refresh token found in logs"
+grep -qF -e E2EFAKEKEY0123456789 -e E2ESECONDKEY9876543210 <<< "$logs" && fail "Bing key found in logs"
 grep -q '"tools":\[' <<< "$logs" && fail "MCP payloads found in logs"
 ok "logs contain no token, key or MCP payload"
 

@@ -17,6 +17,7 @@ Ask Claude about your organic search and analytics in plain language. For exampl
 
 - **Three data sources, one stack**: Google Search Console API, Bing Webmaster API and the GA4 Data and Admin APIs, all exposed as MCP tools.
 - **One Google consent**: a single OAuth sign-in grants `webmasters.readonly` and `analytics.readonly` to both MCP servers.
+- **Several accounts at once**: link more Google accounts and Bing API keys on `/setup`, and query them all through the same two connectors (see [Several Google accounts and Bing keys](#several-google-accounts-and-bing-keys)).
 - **No files to copy**: you sign in to Google in your browser on the published server. No credentials JSON is prepared on another machine.
 - **Minimal `.env`**: the tunnel token plus two non-secret Cloudflare Access identifiers (team domain and application AUD). You enter the Google OAuth client and the Bing API key on a web `/setup` page, and they are stored in a persistent Docker volume.
 - **Zero open ports**: traffic goes out through a Cloudflare Tunnel. Cloudflare Access (Managed OAuth and Dynamic Client Registration) lets in only your email address.
@@ -34,16 +35,17 @@ Claude ──HTTPS──▶ Cloudflare Access (Managed OAuth + DCR, policy = you
                  cloudflared ──┬──▶ setup:8080   /setup, /setup/callback        (verifies the Access JWT)
                                └──▶ gate:8080    /gsc-bing/mcp, /ga4/mcp        (verifies the Access JWT)
                                        │  internal "backend" network only
-                                       ├──▶ gsc-bing:8000  (search-console-mcp 2.1.4 via mux, 2 shared processes)
-                                       └──▶ ga4:8000       (analytics-mcp 1.1.0 via mux, 2 shared processes)
+                                       ├──▶ gsc-bing:8000  (search-console-mcp 2.1.4 via mux, a few shared processes)
+                                       └──▶ ga4:8000       (analytics-mcp 1.1.0 via mux, a few shared processes)
 
-volume seo-data (/data): setup.json (OAuth client, account), google/authorized_user.json (refresh token), bing_api_key
+volume seo-data (/data): setup.json (OAuth client, accounts), google/authorized_user.json (owner's refresh token), bing_api_key
+                         more accounts: google/accounts/<id>.json, bing_keys/<id>, accounts.json (list of accounts, no secret)
 ```
 
 | Service | What it does |
 |---|---|
 | `setup` | Configuration page and web OAuth flow, with Google redirecting to `https://<domain>/setup/callback`. Writes credentials to the volume. Python, standard library only. |
-| `gate` | The only way to the MCP servers. Verifies the Cloudflare Access JWT on every request, enforces the Google account linked in `/setup`, then streams the request to `gsc-bing` or `ga4`. Python, standard library only. |
+| `gate` | The only way to the MCP servers. Verifies the Cloudflare Access JWT on every request, lets through only the owner (the first Google account linked in `/setup`), then streams the request to `gsc-bing` or `ga4`. Python, standard library only. |
 | `gsc-bing` | The npm package [`search-console-mcp`](https://www.npmjs.com/package/search-console-mcp) (Google Search Console + Bing Webmaster Tools), exposed as Streamable HTTP by `mux`, the in-repo multiplexer (`services/mux`). |
 | `ga4` | Google's official GA4 MCP server, the PyPI package [`analytics-mcp`](https://pypi.org/project/analytics-mcp/), exposed as Streamable HTTP by `mux`. |
 | `cloudflared` | Outbound Cloudflare Tunnel. Nothing listens on the host. |
@@ -53,19 +55,35 @@ volume seo-data (/data): setup.json (OAuth client, account), google/authorized_u
 
 Before, `supergateway` (stateful mode) started one MCP server process per HTTP session (~180 MB each for `search-console-mcp`) and kept it for 30 minutes. A burst of connections could exhaust the server's memory and take `cloudflared` down with it (Cloudflare error `1033`).
 
-Now `gsc-bing` and `ga4` run `mux` (`services/mux/mux.mjs`, Node, whose only dependency is `@modelcontextprotocol/sdk` 1.32.2, pinned in `services/mux/package.json`). It starts `MUX_BACKENDS` (default 2) shared stdio MCP server processes per service and serves any number of Streamable HTTP sessions on top of them. A session costs a few KB: it is an SDK `Server` object that relays `tools/list`, `tools/call`, prompts, resources and completion to the least busy process, with progress notifications, cancellation and a timeout. Sharing is safe because `search-console-mcp` and `analytics-mcp` hold no per-client state: every session uses the same credentials, and the servers never send requests to the client. A process that crashes is restarted on the next request, and open sessions survive. Measured: 50 concurrent sessions (`initialize` + `tools/list` + `tools/call`) all succeeded in about 1 s with ~500 MB RSS in total, versus ~9 GB with one process per session. The stack handles 50+ simultaneous connections.
+Now `gsc-bing` and `ga4` run `mux` (`services/mux/mux.mjs`, Node, whose only dependency is `@modelcontextprotocol/sdk` 1.32.2, pinned in `services/mux/package.json`). With one Google account and one Bing key, it starts `MUX_BACKENDS` (default 2) shared stdio MCP server processes per service and serves any number of Streamable HTTP sessions on top of them. A session costs a few KB: it is an SDK `Server` object that relays `tools/list`, `tools/call`, prompts, resources and completion to the least busy process, with progress notifications, cancellation and a timeout. Sharing is safe because `search-console-mcp` and `analytics-mcp` hold no per-client state: credentials belong to a process, not to a session, and the servers never send requests to the client. With [several accounts](#several-google-accounts-and-bing-keys), `mux` runs one process per account instead, started on demand, still shared by every session. A process that crashes is restarted on the next request, and open sessions survive. Measured with a single account: 50 concurrent sessions (`initialize` + `tools/list` + `tools/call`) all succeeded in about 1 s with ~500 MB RSS in total, versus ~9 GB with one process per session. The stack handles 50+ simultaneous connections.
 
 MCP paths and health endpoints (`/gsc-bing/healthz`, `/ga4/healthz`) are unchanged. Settings go in `.env` (see `.env.example`):
 
 | Variable | Default | Effect |
 |---|---|---|
-| `GATE_MAX_SESSIONS` | `100` | Sessions per MCP server allowed by `gate`. Beyond it, the least recently used idle session is closed; busy sessions never are. If all are busy, `503` with `Retry-After`. |
-| `MUX_BACKENDS` | `2` | Shared MCP server processes per service. |
-| `MUX_MAX_SESSIONS` | `200` | Sessions kept open by `mux`; beyond it, the oldest idle one is closed. |
-| `MUX_SESSION_IDLE_MS` | `1800000` (30 min) | A session with no request for this long is closed. |
+| `GATE_MAX_SESSIONS` | `100` | Sessions per MCP server allowed by `gate`. Beyond it, the least recently used idle session is closed, and restored if its client comes back; a busy session never is. If all are busy, `503` with `Retry-After`. |
+| `GATE_UPSTREAM_WAIT` | `30` | Seconds a request waits for an MCP service that is restarting, before `502`. |
+| `MUX_BACKENDS` | `2` | Shared MCP server processes per service. Not used when several accounts are linked. |
+| `MUX_MAX_PROFILES` | `6` | With several accounts: processes per service, one per active account (minimum 2). Beyond it, the least recently used idle process is stopped, and started again when its account is needed. A busy process, or the primary account's, is never stopped. |
+| `MUX_MAX_SESSIONS` | `200` | Sessions kept open by `mux`; beyond it, the oldest idle one is closed, and restored if its client comes back. |
+| `MUX_SESSION_IDLE_MS` | `0` (never) | Free the memory of a session with no request for this many milliseconds. Its client can still come back. |
 | `MUX_REQUEST_TIMEOUT_MS` | `300000` (5 min) | Maximum duration of a relayed request, reset on each progress notification. |
 | `MUX_DEBUG` | off | `1` copies MCP server stderr to the logs. Off by default so MCP payloads (your SEO data) never reach Docker logs. |
-| `MCP_MEM_LIMIT` | `1536m` | Memory limit (`mem_limit`) of the `gsc-bing` and `ga4` containers. |
+| `MCP_MEM_LIMIT` | `1536m` | Memory limit (`mem_limit`) of the `gsc-bing` and `ga4` containers. Raise it if you raise `MUX_MAX_PROFILES`. |
+
+### Connections that do not expire
+
+On this server, an MCP session never expires:
+
+- a session is not closed for inactivity, however long Claude stays silent;
+- if the server no longer knows a session (a service restarted after a change on `/setup` or an update, or the session was closed to stay under a cap), it is restored under the same identifier at the next request, and the client notices nothing. This is safe: a session holds no data of its own, and `gate` checks the Access JWT on every request. Only a session that the client itself ended stays closed;
+- while a service restarts, `gate` holds new requests for up to `GATE_UPSTREAM_WAIT` seconds instead of answering `502` at once. A call that is already running gets 6 seconds to finish, then a clear "server is restarting" error, so Claude can simply try again;
+- open streams get a small keepalive every 25 seconds, so that Cloudflare does not cut them.
+
+Two logins outside this server have a lifetime of their own:
+
+- **Cloudflare Access.** Claude's access is renewed in the background until the *Grant session duration* of the Access application ends (see [step 3](#3-cloudflare-access-managed-oauth--dcr)). Set it as long as you can. Cloudflare documents no "never expires" option, does not state the maximum, and does not say whether using the connector extends it. When it ends, Claude asks you to log in to Cloudflare again; nothing has to be reconfigured.
+- **Google.** With the consent screen **In production**, a linked account stays connected until you revoke it or leave it unused for 6 months. In "Testing" mode it lasts 7 days.
 
 ---
 
@@ -78,7 +96,7 @@ MCP paths and health endpoints (`/gsc-bing/healthz`, `/ga4/healthz`) are unchang
 3. Configure the **OAuth consent screen** (Google Auth Platform):
    - user type: **External**;
    - scopes: `…/auth/webmasters.readonly`, `…/auth/analytics.readonly`, `openid` and `email`;
-   - **publishing status: "In production"**. In "Testing" mode, refresh tokens expire after **7 days**. The app is unverified, so Google shows a warning: click *Advanced → Go to …*. You don't need verification for your own account.
+   - **publishing status: "In production"**. In "Testing" mode, refresh tokens expire after **7 days**. The app is unverified, so Google shows a warning: click *Advanced → Go to …*. You don't need verification for your own accounts.
 4. Create an **OAuth client ID** of type **Web application**:
    - **Authorized redirect URI**: `https://seo.example.com/setup/callback`, using your own domain. The `/setup` page shows the exact value.
    - Keep the client ID and secret. You will paste them into `/setup`, never into a file.
@@ -108,12 +126,16 @@ Optional, recommended: in each route's settings, under *Access*, enable **Protec
    - **Domain**: `seo.example.com`, with no path, so one policy covers `/setup`, `/gsc-bing/mcp` and `/ga4/mcp`;
    - **Policy**: *Allow → Include → Emails →* `you@example.com`;
    - in the application settings, enable **Managed OAuth** (Access acts as the OAuth authorization server for MCP clients) and **Dynamic Client Registration**. If the UI asks for allowed redirect URIs, add Claude's: `https://claude.ai/api/mcp/auth_callback`.
-3. Note two values for `.env` (they are identifiers, not secrets):
+3. Make the login last, so that Claude does not ask you to log in again too often:
+   - in the application's *Advanced settings*, under the Managed OAuth settings, set **Grant session duration** to the longest value accepted (API: `oauth_configuration.grant.session_duration`). It is the lifetime of the refresh token given to Claude: when it ends, you have to log in again;
+   - leave **Access token lifetime** short (15 minutes by default). Claude renews that token by itself, and Access checks your policy again at each renewal;
+   - raise the **session duration** of the application (and of the policy, if it sets its own) and the **global session duration** (*Access settings*) to **one month**, the documented maximum. They govern your browser logins, `/setup` included.
+4. Note two values for `.env` (they are identifiers, not secrets):
    - `ACCESS_TEAM_DOMAIN`: your team domain, for example `my-team.cloudflareaccess.com` (*Settings → Custom pages*, or the team name chosen at sign-up);
    - `ACCESS_AUD`: the **Application Audience (AUD) Tag**, on the application's *Overview* tab.
-4. To check, open `https://seo.example.com/setup` in a private window. Cloudflare must ask you to log in first.
+5. To check, open `https://seo.example.com/setup` in a private window. Cloudflare must ask you to log in first.
 
-> Defense in depth: `setup` and `gate` do not trust any plain header. They verify the `Cf-Access-Jwt-Assertion` JWT that Access adds to every request: RS256 signature against your team's public keys, issuer, audience (AUD) and expiry. Without `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`, they refuse everything. `setup` also requires the Google account you connect to be **the same** as the one Access authenticated, and revokes the token otherwise. Once that account is linked, `gate` refuses every other Access user.
+> Defense in depth: `setup` and `gate` do not trust any plain header. They verify the `Cf-Access-Jwt-Assertion` JWT that Access adds to every request: RS256 signature against your team's public keys, issuer, audience (AUD) and expiry. Without `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`, they refuse everything. `setup` also requires the first Google account you connect to be **the same** as the one Access authenticated, and revokes the token otherwise. That account is the owner: once it is linked, `gate` refuses every other Access user, and only the owner can add more accounts.
 
 ### 4. Deploy on the arm64 server
 
@@ -149,7 +171,7 @@ Open `https://seo.example.com/setup`:
 2. **Sign in with Google**: one consent covers Search Console and Analytics. Tick every box. When you come back, the page shows how many GSC and GA4 properties are reachable, or the exact error.
 3. **Bing API key**: *Bing Webmaster Tools → Settings → API access → API Key*. The key is checked immediately against the Bing API.
 
-Each save restarts `gsc-bing` and `ga4` within a few seconds.
+Each save restarts `gsc-bing` and `ga4` within a few seconds. To link more accounts, see [Several Google accounts and Bing keys](#several-google-accounts-and-bing-keys).
 
 ### 6. Add the custom connector in Claude
 
@@ -174,6 +196,41 @@ The exact menu names, and how a portal authenticates to servers that are themsel
 
 ---
 
+## Several Google accounts and Bing keys
+
+One instance can use several Google accounts and several Bing API keys at the same time, for example yours and those of your clients. The two connectors in Claude stay the same. With a single account, nothing changes and there is nothing to migrate.
+
+**Add an account.** Connect your own Google account first: it must be the one you use for Cloudflare Access. Then, on `/setup`:
+
+- add another Google account and sign in with it. It goes through the same Google consent, with the same OAuth client. The consent screen must be **In production**; in "Testing" mode, each additional address must be listed as a **test user**, and its token expires after 7 days;
+- add another Bing API key, with an optional label to recognize it.
+
+All Google accounts use the same OAuth client: if you change it, reconnect each of them.
+
+**Which account is used.** For each tool call, in this order:
+
+1. the optional `account` parameter, which every tool accepts once several accounts are linked: the email address of a Google account, or the label of a Bing key;
+2. otherwise, the account that has access to the Search Console / Bing site (`gsc-bing`) or the GA4 property (`ga4`) in the request;
+3. otherwise, the primary account (yours), and the answer says so. It also says when an account could not be read, for example because its access was revoked.
+
+Tools that change something (`sitemaps_submit`, `sitemaps_delete`, `sites_manage`, `indexing_submit`) never fall back: if no account is known for the site, they change nothing and ask for `account`. In `gsc-bing`, the AdSense tools and `analytics_advanced` name no site, so they use the primary account unless you give `account`.
+
+A site you just added in Google or Bing can take up to 15 minutes to be matched to its account if Claude already asked for it. Listing your sites finds it at once.
+
+Without `account`, `sites_list`, `get_account_summaries`, `diagnostics`, and `site_health_check` without a site cover every account, and each entry names its account. If one account fails, its error is reported and the others are still listed.
+
+You rarely need to name an account. When you do, say it in your prompt:
+
+- "List all my Search Console sites, across every account."
+- "With the client@example.com account, list the GA4 properties."
+- "Using the Bing key labeled Client X, which sites do I have access to?"
+
+**One owner.** Linking an account gives its data to you, not access to its holder: Cloudflare Access and `gate` still let in only the owner, who alone can add accounts. Everything Claude does through the connectors can read all the linked accounts.
+
+**Remove an account.** On `/setup`, each Google account can be disconnected and revoked on its own, and each Bing key deleted on its own. The others keep working. Accounts are managed only there: `accounts_manage` lists them but changes nothing.
+
+**Memory.** Expect roughly one process of 150-200 MB per active account in each of `gsc-bing` and `ga4`, up to `MUX_MAX_PROFILES` (default 6) per service. The default `MCP_MEM_LIMIT` (`1536m`) leaves room for 6. If you raise `MUX_MAX_PROFILES`, raise `MCP_MEM_LIMIT` by about 200 MB per extra account, within what the server has. You can link more accounts than `MUX_MAX_PROFILES`: the first request to an account whose process is stopped just waits for it to start. On a small server, lower it.
+
 ## Example prompts
 
 - "Which queries lost clicks in Google and Bing over the last 28 days?"
@@ -190,16 +247,18 @@ The exact menu names, and how a portal authenticates to servers that are themsel
 
 **ga4** (`/ga4/mcp`, analytics-mcp): `get_account_summaries`, `get_property_details`, `list_google_ads_links`, `list_property_annotations`, `list_key_events`, `get_custom_dimensions_and_metrics`, `run_report`, `run_realtime_report`, `run_funnel_report`, `run_conversions_report`.
 
+With [several accounts](#several-google-accounts-and-bing-keys), every tool also takes an optional `account` parameter.
+
 Only read-only scopes are requested. Write and indexing tools return an authorization error, which is expected.
 
 ## Security model
 
 - **Network**: no published ports. `cloudflared` only reaches `setup` and `gate`. The MCP servers sit on a separate internal network that only `gate` can reach.
-- **Identity**: Cloudflare Access protects every path, with a single-email policy. `setup` and `gate` independently verify the signed Access JWT (signature, issuer, AUD, expiry) on every request, so a forged header, a token from another team or application, or an expired token is refused, even if a route were published without Access. Once a Google account is linked, only that email gets through `gate`.
-- **Secrets**: they live only in `.env` (tunnel token; the Access team domain and AUD are not secret) and in the `mcp-seo-geo-stack_seo-data` volume, with files at mode `0600`. Secrets are excluded from git (`.gitignore`) and from the build context (`.dockerignore`), so they never end up in an image.
+- **Identity**: Cloudflare Access protects every path, with a single-email policy. `setup` and `gate` independently verify the signed Access JWT (signature, issuer, AUD, expiry) on every request, so a forged header, a token from another team or application, or an expired token is refused, even if a route were published without Access. Once the first Google account is linked, only that email, the owner's, gets through `gate`. Additional Google accounts are data sources: they give their holders no access, and only the owner can add them.
+- **Secrets**: they live only in `.env` (tunnel token; the Access team domain and AUD are not secret) and in the `mcp-seo-geo-stack_seo-data` volume (one file per account), with files at mode `0600`. Secrets are excluded from git (`.gitignore`) and from the build context (`.dockerignore`), so they never end up in an image.
 - **Containers**: non-root (uid 10001), `read_only`, `cap_drop: ALL`, `no-new-privileges`. MCP services mount the volume read-only.
 - **Logs**: `mux` never logs MCP payloads (your SEO data), and it drops the MCP servers' stderr unless `MUX_DEBUG=1`, so none of it reaches Docker logs.
-- **OAuth**: PKCE, a random `state`, a CSRF token on every form, and revocation from `/setup`.
+- **OAuth**: PKCE, a random `state`, a CSRF token on every form (requests coming from another site, sibling subdomains included, are refused), and revocation of each account from `/setup`.
 - **Updater**: it mounts the Docker socket, which is equivalent to root on the host, so that it can redeploy the stack. It runs on its own network with no access to the MCP services, without capabilities other than `SETUID`/`SETGID` (to run git as the owner of the checkout), and it only deploys what is merged into the repository's `main` branch. Anyone who can push to that branch can change what runs on your server: protect it accordingly, or set `UPDATE_INTERVAL=0` to turn automatic updates off.
 
 ## Automatic updates
@@ -237,12 +296,14 @@ git pull && docker compose up -d --build
 
 | Test | What it checks | Command |
 |---|---|---|
-| `tests/test_setup_flow.py` | The full `/setup` OAuth flow against a mock Google: Access JWT verification (forged header, foreign key, expired, wrong audience or issuer, `alg: none`, tampered payload), CSRF, PKCE, state, account matching, file permissions, revocation | `python3 tests/test_setup_flow.py` |
-| `tests/test_gate.py` | The gate against a fake MCP server: no request gets through without a valid JWT, JWT and cookies not forwarded, linked-account lock, SSE streaming | `python3 tests/test_gate.py` |
-| `tests/test_gate_sessions.py` | Session cap: least recently used idle session closed first, busy sessions never closed, `503` when all are busy | `python3 tests/test_gate_sessions.py` |
-| `tests/test_mux.mjs` | The multiplexer: 50 concurrent sessions served by 2 shared processes, progress relayed, cancellation, crash and restart, `404` for an unknown session, session cap | `cd services/mux && npm ci && node ../../tests/test_mux.mjs` |
+| `tests/test_setup_flow.py` | The full `/setup` OAuth flow against a mock Google: Access JWT verification (forged header, foreign key, expired, wrong audience or issuer, `alg: none`, tampered payload), CSRF, PKCE, state, account matching, additional Google accounts and Bing keys, file permissions, revocation | `python3 tests/test_setup_flow.py` |
+| `tests/test_gate.py` | The gate against a fake MCP server: no request gets through without a valid JWT, JWT and cookies not forwarded, linked-account lock, SSE streaming, request held while the MCP server restarts | `python3 tests/test_gate.py` |
+| `tests/test_gate_sessions.py` | Session cap: least recently used idle session closed first and restored when its client returns, busy sessions never closed, `503` when all are busy | `python3 tests/test_gate_sessions.py` |
+| `tests/test_mux.mjs` | The multiplexer: 50 concurrent sessions served by 2 shared processes, progress relayed, cancellation, crash and restart, sessions restored after a restart or an eviction, keepalive on open streams, session cap | `cd services/mux && npm ci && node ../../tests/test_mux.mjs` |
+| `tests/test_mux_accounts.mjs` | The multiplexer with several accounts, against a fake MCP server: `account` parameter, choice by site or GA4 property, merged lists, limit on the number of processes | `cd services/mux && npm ci && node ../../tests/test_mux_accounts.mjs` |
+| `tests/test_entrypoint.sh` | The launcher of the MCP services: waits for a Google account or a Bing key (primary or additional), then exports the credentials | `bash tests/test_entrypoint.sh` |
 | `tests/mcp-smoke.mjs` | MCP over Streamable HTTP: `initialize`, `tools/list`, and an optional `tools/call` | `node tests/mcp-smoke.mjs <url>` |
-| `tests/e2e.sh` | The full Docker stack on an arm64 runner: images, wait-for-config, credential reload, both MCP endpoints | `bash tests/e2e.sh` |
+| `tests/e2e.sh` | The full Docker stack on an arm64 runner: images, wait-for-config, credential reload, both MCP endpoints, sessions surviving a restart, a second Google account and Bing key | `bash tests/e2e.sh` |
 | `tests/updater-e2e.sh` | Automatic updates against a local git origin: new commit deployed (updater included), data kept, broken commit harmless, no root-owned files | `bash tests/updater-e2e.sh` |
 
 The `test.yml` workflow runs all of them on every push and pull request.
@@ -258,14 +319,16 @@ docker run --rm -v mcp-seo-geo-stack_seo-data:/data:ro -v "$PWD":/out alpine tar
 | Symptom | Fix |
 |---|---|
 | `502` on `/gsc-bing/mcp` or `/ga4/mcp` | The service is waiting for configuration. Complete `/setup`, then check `docker compose logs gsc-bing ga4`. |
+| Claude asks to log in to Cloudflare again | The *Grant session duration* of the Access application has ended. Raise it (see [step 3](#3-cloudflare-access-managed-oauth--dcr)), then log in. |
 | `/setup` says "Accès refusé … jeton Cloudflare Access absent" | The request bypassed Access. Make sure the Access application covers the hostname. |
 | `/setup` says "Cloudflare Access n'est pas configuré" (503), MCP calls get `403` | Set `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` in `.env`, then `docker compose up -d`. |
 | `403` "jeton destiné à une autre application" | `ACCESS_AUD` does not match the AUD tag of the Access application that protects the hostname. |
 | `redirect_uri_mismatch` from Google | The URI in Google Cloud must exactly match the one shown in `/setup`. |
 | "No refresh token" | Remove the app at myaccount.google.com/permissions, then reconnect. |
 | `403 API has not been used` | Enable that API in the OAuth client's Google Cloud project. |
+| Google refuses to connect an additional account (`access_denied`) | The consent screen is in "Testing" and that address is not a test user. Publish it to production, or add the address to the test users. |
 | Token expires after 7 days | The consent screen is still in "Testing". Publish it to production and reconnect. |
-| Cloudflare error `1033` (tunnel unreachable), connectors drop when several requests run at once | The server ran out of memory and took `cloudflared` down. This came from `supergateway`, which started one MCP server process (~180 MB) per session. It is replaced by `mux`, which serves every session from 2 shared processes per service (see [Concurrency and memory](#concurrency-and-memory)): 50 sessions use ~500 MB in total. `gate` allows `GATE_MAX_SESSIONS` (default 100) sessions per MCP server and each MCP container has a memory limit (`MCP_MEM_LIMIT`, default `1536m`). Make sure the server runs the current version, then check with `docker compose ps`, `docker stats --no-stream` and `sudo dmesg -T \| grep -i oom`. On a very small instance, lower `GATE_MAX_SESSIONS` or `MUX_BACKENDS`. |
+| Cloudflare error `1033` (tunnel unreachable), connectors drop when several requests run at once | The server ran out of memory and took `cloudflared` down. This came from `supergateway`, which started one MCP server process (~180 MB) per session. It is replaced by `mux`, which serves every session from a few shared processes per service (see [Concurrency and memory](#concurrency-and-memory)): with one account, 50 sessions use ~500 MB in total. `gate` allows `GATE_MAX_SESSIONS` (default 100) sessions per MCP server and each MCP container has a memory limit (`MCP_MEM_LIMIT`, default `1536m`). Make sure the server runs the current version, then check with `docker compose ps`, `docker stats --no-stream` and `sudo dmesg -T \| grep -i oom`. On a very small instance, lower `GATE_MAX_SESSIONS`, and `MUX_BACKENDS` or, with several accounts, `MUX_MAX_PROFILES`. |
 | Updates are no longer applied | Check `docker compose logs updater`. "fast-forward impossible" means tracked files were edited on the server or the branch diverged: run `git status`, then `git stash` or `git reset --hard origin/main`. |
 
 ## FAQ
@@ -279,14 +342,17 @@ Yes. The `gsc-bing` service wraps `search-console-mcp`, which supports the Bing 
 ### How do I connect Google Analytics 4 (GA4) to Claude?
 Add `https://<your-domain>/ga4/mcp` as a second connector. It runs Google's official `analytics-mcp` server with the same Google sign-in, so there is no second consent.
 
+### Can I connect several Google accounts or Bing keys at the same time?
+Yes. Add them on `/setup`. The same two connectors then cover all of them, and the right account is picked from the site or GA4 property you ask about. See [Several Google accounts and Bing keys](#several-google-accounts-and-bing-keys).
+
 ### Does it work on Oracle Cloud Free Tier ARM (Ampere A1)?
-Yes. It was designed for it. Everything is `linux/arm64` and built natively. The stack is light: two Node processes, one Python process and `cloudflared`.
+Yes. It was designed for it. Everything is `linux/arm64` and built natively. The stack is light with one account: a few hundred MB of memory for each MCP service. Each additional active account adds a process to it (see [Several Google accounts and Bing keys](#several-google-accounts-and-bing-keys)).
 
 ### Is my data sent to a third party?
 Your data flows directly between your server and the Google and Bing APIs, and between Claude and your server through Cloudflare. Credentials never leave your Docker volume. Nothing is logged by the MCP gateways.
 
 ### Why not use analytics-mcp's built-in OAuth mode?
-`analytics-mcp` 1.1.0 has a multi-tenant HTTP mode with its own OAuth server. However, it needs its own Bearer token in the `Authorization` header, which conflicts with Cloudflare Access Managed OAuth, and it keeps clients and tokens in memory, so every restart would force a new authorization. Running it over stdio with a shared `authorized_user` credential gives one consent and survives restarts.
+`analytics-mcp` 1.1.0 has a multi-tenant HTTP mode with its own OAuth server. However, it needs its own Bearer token in the `Authorization` header, which conflicts with Cloudflare Access Managed OAuth, and it keeps clients and tokens in memory, so every restart would force a new authorization. Running it over stdio with a shared `authorized_user` credential gives one consent per Google account and survives restarts.
 
 ### Will the Google refresh token expire?
 Not if the OAuth consent screen is **In production**. It stays valid until you revoke it or leave it unused for 6 months. In "Testing" mode it expires after 7 days.
@@ -301,8 +367,9 @@ The `genai_query_insights` tool flags queries that look like AI-assisted or conv
 
 - **search-console-mcp 2.1.4**: its built-in `setup` starts a server on `127.0.0.1`, which is unusable on a headless server. It does read `GOOGLE_APPLICATION_CREDENTIALS` and passes it to `google.auth.GoogleAuth({ keyFilename })`, and google-auth-library accepts an **`authorized_user`** file (client_id, client_secret, refresh_token). It reads `BING_API_KEY` for Bing. Calls to `@napi-rs/keyring` sit inside `try/catch`, so there is **no hard dependency on an OS keychain**. Its encrypted config file (`~/.search-console-mcp-config.enc`) is not used here.
 - **analytics-mcp 1.1.0**: in stdio mode it uses `google.auth.default()`, which loads the **same** `authorized_user` file.
+- **Several accounts**: neither package has to know about them. `mux` reads the list of accounts written by `/setup` (`accounts.json`, no secret in it), starts one process per account with that account's credentials in its environment, and finds which account holds a site or a property by asking the servers' own `sites_list` and `get_account_summaries` tools.
 - **Automatic reload**: after each change, `/setup` bumps `/data/.version`. The shared launcher (`services/common/entrypoint.sh`) sees it, stops the MCP server, and Docker restarts the container (`restart: unless-stopped`). No Docker socket is needed for this.
-- **mux** (`services/mux/mux.mjs`) replaces supergateway 4.2.2, whose stateful mode started one MCP child process per session (~180 MB each, kept 30 minutes) and exhausted the server's memory under load. mux starts 2 stdio MCP server processes per service (`MUX_BACKENDS`) and gives each Streamable HTTP session its own MCP SDK `Server` object, which relays requests to the least busy process with progress, cancellation and a timeout. This works because search-console-mcp and analytics-mcp are stateless per client: same credentials for everyone and no server-to-client requests (sampling, roots, elicitation). A crashed process is restarted on the next request without closing sessions.
+- **mux** (`services/mux/mux.mjs`) replaces supergateway 4.2.2, whose stateful mode started one MCP child process per session (~180 MB each, kept 30 minutes) and exhausted the server's memory under load. mux starts 2 stdio MCP server processes per service (`MUX_BACKENDS`), or one per active account when several are linked (`MUX_MAX_PROFILES`), and gives each Streamable HTTP session its own MCP SDK `Server` object, which relays requests to the least busy process, or to that of the chosen account, with progress, cancellation and a timeout. This works because search-console-mcp and analytics-mcp are stateless per client: credentials are set per process, and there are no server-to-client requests (sampling, roots, elicitation). A crashed process is restarted on the next request without closing sessions, and a session unknown to mux (after a restart, for example) is restored under its own identifier.
 
 ## Project layout
 
@@ -312,13 +379,13 @@ The `genai_query_insights` tool flags queries that look like AI-assisted or conv
 ├── .env.example
 ├── renovate.json
 ├── .github/workflows/{build.yml,test.yml}
-├── tests/{test_setup_flow.py,test_gate.py,test_gate_sessions.py,test_mux.mjs,fake-mcp-server.mjs,mcp-smoke.mjs,mcp-load.mjs,e2e.sh,updater-e2e.sh}
+├── tests/{test_setup_flow.py,test_gate.py,test_gate_sessions.py,test_mux.mjs,test_mux_accounts.mjs,test_entrypoint.sh,fake-mcp-server.mjs,fake-accounts-server.mjs,mcp-smoke.mjs,mcp-load.mjs,e2e.sh,updater-e2e.sh}
 └── services/
     ├── common/entrypoint.sh      # wait for config + restart on change
     ├── common/access_jwt.py      # Cloudflare Access JWT verification
     ├── setup/{Dockerfile,app.py}
     ├── gate/{Dockerfile,gate.py} # auth gateway in front of the MCP servers
-    ├── mux/{package.json,mux.mjs} # multiplexer: many MCP sessions, 2 shared MCP server processes
+    ├── mux/{package.json,mux.mjs,accounts.mjs} # multiplexer: many MCP sessions, a few shared MCP server processes, account routing
     ├── gsc-bing/{Dockerfile,package.json,package-lock.json}
     ├── ga4/{Dockerfile,requirements.txt}
     └── updater/{Dockerfile,updater.sh}   # automatic updates

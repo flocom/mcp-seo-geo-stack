@@ -31,15 +31,18 @@ from test_gate import check, free_port, results, wait_port  # noqa: E402
 KEY = Key(tempfile.mkdtemp(prefix="access-key-"))
 INIT = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode()
 CALL = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "slow"}}).encode()
+STREAMS_DONE = threading.Event()
 
 
 class FakeGateway(BaseHTTPRequestHandler):
-    """Like an MCP Streamable HTTP server: initialize opens a session, DELETE closes it, unknown id -> 404."""
+    """Like services/mux: initialize opens a session, an unknown id is recreated, an id ended by its client -> 404."""
 
     protocol_version = "HTTP/1.1"
     ids = itertools.count(1)
     open: set[str] = set()
     deleted: list[str] = []
+    ended: set[str] = set()  # by the client, without X-Mux-Evict
+    refuse: set[str] = set()  # sessions with a call that just started: eviction answered 409
     lock = threading.Lock()
 
     def log_message(self, *a):
@@ -48,7 +51,20 @@ class FakeGateway(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/certs":
             return self._send(200, json.dumps(KEY.jwks()).encode())
-        self._send(404, b"{}")
+        sid = self.headers.get("Mcp-Session-Id")
+        if self.path == "/mcp/mcp" and sid:  # SSE stream, open until the test ends
+            with self.lock:
+                self.open.add(sid)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"d\r\n: keepalive\n\n\r\n")
+            self.wfile.flush()
+            STREAMS_DONE.wait(20)
+            self.close_connection = True
+            return None
+        return self._send(404, b"{}")
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -58,8 +74,10 @@ class FakeGateway(BaseHTTPRequestHandler):
                 new = f"s{next(self.ids)}"
                 self.open.add(new)
             return self._send(200, b'{"result":{}}', {"Mcp-Session-Id": new})
-        if sid not in self.open:
-            return self._send(404, b'{"error":"Session not found"}')
+        with self.lock:
+            if sid in self.ended:
+                return self._send(404, b'{"error":"Session not found"}')
+            self.open.add(sid)
         if b'"slow"' in body:
             time.sleep(1.5)
         self._send(200, b'{"result":"ok"}')
@@ -67,10 +85,15 @@ class FakeGateway(BaseHTTPRequestHandler):
     def do_DELETE(self):
         sid = self.headers.get("Mcp-Session-Id")
         with self.lock:
+            if sid in self.refuse and self.headers.get("X-Mux-Evict") == "1":
+                self.refuse.discard(sid)
+                return self._send(409, b"")
             known = sid in self.open
             self.open.discard(sid)
             if known:
                 self.deleted.append(sid)
+            if self.headers.get("X-Mux-Evict") != "1":
+                self.ended.add(sid)
         self._send(200 if known else 404, b"")
 
     def _send(self, status, body, extra=None):
@@ -113,7 +136,13 @@ def main() -> int:
         c = post(INIT).getheader("Mcp-Session-Id")
         check("third session closes the least recently used idle one (b)",
               FakeGateway.deleted == [b] and FakeGateway.open == {a, c}, (FakeGateway.deleted, FakeGateway.open))
-        check("the evicted session gets 404, so its client re-initializes", post(CALL, b).status == 404)
+        FAST = CALL.replace(b"slow", b"fast")
+        check("the evicted session keeps working for its client", post(FAST, b).status == 200)
+        check("the returning session takes a slot back (least recently used idle one closed)",
+              FakeGateway.open == {b, c} and FakeGateway.deleted == [b, a], (FakeGateway.deleted, FakeGateway.open))
+        post(FAST, a)
+        post(FAST, c)
+        check("still never more than the cap", FakeGateway.open == {a, c}, FakeGateway.open)
 
         # a and c both busy: no room for a new session.
         slow = [threading.Thread(target=post, args=(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
@@ -122,6 +151,7 @@ def main() -> int:
         for t in slow:
             t.start()
         time.sleep(0.4)
+        check("every session busy -> returning session refused, 503", post(FAST, b).status == 503)
         refused = post(INIT)
         check("every session busy -> new session refused, 503 + Retry-After",
               refused.status == 503 and refused.getheader("Retry-After") == "5", refused.status)
@@ -133,14 +163,39 @@ def main() -> int:
 
         conn = http.client.HTTPConnection("127.0.0.1", gate_port, timeout=15)
         sid = sorted(FakeGateway.open)[0]
-        conn.request("DELETE", "/mcp/mcp", headers={"Cf-Access-Jwt-Assertion": token, "Mcp-Session-Id": sid})
+        conn.request("DELETE", "/mcp/mcp", headers={"Cf-Access-Jwt-Assertion": token, "Mcp-Session-Id": sid,
+                                                    "X-Mux-Evict": "1"})  # stripped: reserved to the gate
         conn.getresponse().read()
+        check("a session ended by its client stays closed (404)", post(FAST, sid).status == 404)
         evicted = len(FakeGateway.deleted)
         d = post(INIT).getheader("Mcp-Session-Id")
         check("a session ended by its client frees its slot (no eviction needed)",
               d and len(FakeGateway.deleted) == evicted and len(FakeGateway.open) == 2,
               (FakeGateway.deleted, FakeGateway.open))
+
+        # A session with an open GET stream is kept in preference to one without.
+        def stream(sid):
+            conn = http.client.HTTPConnection("127.0.0.1", gate_port, timeout=15)
+            conn.request("GET", "/mcp/mcp", headers={"Cf-Access-Jwt-Assertion": token, "Mcp-Session-Id": sid})
+            return conn, conn.getresponse()
+
+        other = next(x for x in FakeGateway.open if x != d)
+        kept = stream(d)
+        post(FAST, other)  # d is now the least recently used, but it has a stream
+        e = post(INIT).getheader("Mcp-Session-Id")
+        check("session without a stream evicted first", FakeGateway.deleted[-1] == other and FakeGateway.open == {d, e},
+              (FakeGateway.deleted, FakeGateway.open))
+        evicted = len(FakeGateway.deleted)
+        back = stream(other)
+        check("a stream that reopens at the cap evicts nobody (no eviction loop)",
+              back[1].status == 200 and len(FakeGateway.deleted) == evicted, FakeGateway.deleted)
+
+        FakeGateway.refuse.add(e)
+        check("eviction refused because a call just started (409): the new session still opens", post(INIT).status == 200)
+        check("the session with that call is kept", e in FakeGateway.open and post(FAST, e).status == 200, FakeGateway.open)
+        del kept, back
     finally:
+        STREAMS_DONE.set()
         proc.terminate()
         proc.communicate(timeout=5)
         upstream.shutdown()

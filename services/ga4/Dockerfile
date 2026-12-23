@@ -10,7 +10,7 @@ FROM node:24-trixie-slim AS mux
 WORKDIR /opt/mux
 COPY services/mux/package.json services/mux/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-COPY services/mux/mux.mjs ./
+COPY services/mux/mux.mjs services/mux/accounts.mjs ./
 
 # --- analytics-mcp (Python) --------------------------------------------------
 FROM python:3.13-slim-trixie
@@ -48,4 +48,5 @@ CMD ["node", "/opt/mux/mux.mjs", \
      "--port", "8000", \
      "--path", "/ga4/mcp", \
      "--health", "/ga4/healthz", \
+     "--router", "ga4", \
      "--", "/opt/venv/bin/analytics-mcp"]

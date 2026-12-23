@@ -14,9 +14,13 @@ Plafond de sessions : les sessions sont servies par quelques processus MCP parta
 elles coûtent peu, mais leur nombre reste borné pour que des clients qui ne ferment jamais leurs
 sessions ne s'accumulent pas. La passerelle suit les sessions ouvertes par serveur MCP : au-delà
 de GATE_MAX_SESSIONS (100 par défaut), une nouvelle session (initialize) ferme d'abord la plus
-ancienne session inactive (DELETE vers le serveur MCP). Le client de cette session reçoit
-404 à sa requête suivante et en ouvre une nouvelle, comme le prévoit la spécification MCP. Si
-toutes les sessions ont une requête en cours, la nouvelle est refusée (503, Retry-After).
+ancienne session inactive (DELETE vers le serveur MCP, avec X-Mux-Evict). Le client ne le voit
+pas : à sa requête suivante, mux recrée la session sous le même identifiant et la passerelle la
+suit de nouveau. Si toutes les sessions ont une requête en cours, la nouvelle est refusée (503,
+Retry-After).
+
+Redémarrage d'un serveur MCP (mise à jour, changement dans /setup) : la passerelle attend qu'il
+réponde de nouveau, GATE_UPSTREAM_WAIT secondes au plus (30 par défaut), avant de renvoyer 502.
 
 Bibliothèque standard Python uniquement.
 """
@@ -28,7 +32,8 @@ import json
 import os
 import sys
 import threading
-from collections import OrderedDict
+import time
+from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # access_jwt.py : copié à côté de gate.py dans l'image, dans services/common/ dans le dépôt.
@@ -40,7 +45,8 @@ SETUP_FILE = os.path.join(os.environ.get("DATA_DIR", "/data"), "setup.json")
 MAX_BODY = 10 * 1024 * 1024
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
               "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"}
-NOT_FORWARDED = HOP_BY_HOP | {"cf-access-jwt-assertion", "cookie"}
+EVICT_HEADER = "X-Mux-Evict"  # réservé à la passerelle : retiré des requêtes des clients
+NOT_FORWARDED = HOP_BY_HOP | {"cf-access-jwt-assertion", "cookie", EVICT_HEADER.lower()}
 
 
 def parse_routes(spec: str) -> list[tuple[str, str, int]]:
@@ -55,20 +61,23 @@ def parse_routes(spec: str) -> list[tuple[str, str, int]]:
 
 ROUTES = parse_routes(os.environ.get("GATE_ROUTES", "/gsc-bing/=gsc-bing:8000,/ga4/=ga4:8000"))
 MAX_SESSIONS = max(1, int(os.environ.get("GATE_MAX_SESSIONS") or "100"))
+UPSTREAM_WAIT = max(0.0, float(os.environ.get("GATE_UPSTREAM_WAIT") or "30"))
 
 
 class Sessions:
     """Sessions MCP ouvertes, par serveur, de la moins récemment utilisée à la plus récente.
 
     Pour chaque session : nombre de requêtes POST en cours (une session occupée n'est jamais
-    fermée pour faire de la place). Le flux GET d'une session ne compte pas : il reste ouvert
-    tant que le client est connecté, même inactif.
+    fermée pour faire de la place). Le flux GET d'une session ne la rend pas occupée : il reste
+    ouvert tant que le client est connecté, même inactif. Mais une session sans flux est choisie
+    de préférence : couper un flux fait revenir le client aussitôt.
     """
 
     def __init__(self, limit: int):
         self.limit = limit
         self.lock = threading.Lock()
         self.routes: dict[str, OrderedDict[str, int]] = {}
+        self.streams: Counter[tuple[str, str]] = Counter()  # flux GET ouverts
 
     def _of(self, route: str) -> OrderedDict[str, int]:
         return self.routes.setdefault(route, OrderedDict())
@@ -97,13 +106,28 @@ class Sessions:
                 sessions[sid] = max(0, sessions[sid] - 1)
                 sessions.move_to_end(sid)
 
+    def known(self, route: str, sid: str) -> bool:
+        with self.lock:
+            return sid in self._of(route)
+
+    def stream(self, route: str, sid: str, delta: int) -> None:
+        with self.lock:
+            self.streams[route, sid] += delta
+            if self.streams[route, sid] <= 0:
+                del self.streams[route, sid]
+
+    def full(self, route: str) -> bool:
+        with self.lock:
+            return len(self._of(route)) >= self.limit
+
     def make_room(self, route: str) -> list[str] | None:
         """Sessions à fermer pour en ouvrir une de plus (None : toutes occupées, refuser)."""
         with self.lock:
             sessions = self._of(route)
             victims = []
             while len(sessions) >= self.limit:
-                idle = next((sid for sid, busy in sessions.items() if busy == 0), None)
+                free = [sid for sid, busy in sessions.items() if busy == 0]
+                idle = next((sid for sid in free if (route, sid) not in self.streams), free[0] if free else None)
                 if idle is None:
                     for sid in victims:  # rien n'est fermé : on remet les sessions choisies
                         sessions[sid] = 0
@@ -127,6 +151,25 @@ def is_initialize(body: bytes) -> bool:
         return False
     messages = message if isinstance(message, list) else [message]
     return any(isinstance(m, dict) and m.get("method") == "initialize" for m in messages)
+
+
+def connect(host: str, port: int) -> http.client.HTTPConnection:
+    """Connexion au serveur MCP, en attendant qu'il revienne s'il redémarre.
+
+    Seule la connexion est retentée, jamais une requête déjà envoyée : aucun appel n'est exécuté
+    deux fois.
+    """
+    deadline = time.monotonic() + UPSTREAM_WAIT
+    while True:
+        conn = http.client.HTTPConnection(host, port, timeout=30)
+        try:
+            conn.connect()
+            return conn
+        except OSError:
+            conn.close()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
 
 
 def owner() -> str:
@@ -214,7 +257,11 @@ class Gate(BaseHTTPRequestHandler):
         sid = (self.headers.get("Mcp-Session-Id") or "").strip()
 
         opening = self.command == "POST" and not sid and is_initialize(body)
-        if opening:
+        # Session fermée faute de place, ou d'avant un redémarrage : mux la recrée, elle reprend une place.
+        returning = self.command in ("GET", "POST") and bool(sid) and not SESSIONS.known(route, sid)
+        if returning and self.command == "GET" and SESSIONS.full(route):
+            returning = False  # un flux qui se rouvre ne prend la place de personne (mux a son propre plafond)
+        if opening or returning:
             victims = SESSIONS.make_room(route)
             if victims is None:
                 sys.stderr.write(f"{route} : {MAX_SESSIONS} sessions occupées, nouvelle session refusée\n")
@@ -228,39 +275,57 @@ class Gate(BaseHTTPRequestHandler):
                 self.wfile.write(body503)
                 return
             for victim in victims:
-                self._close_session(host, port, victim)
+                self._close_session(route, host, port, victim)
 
+        if returning:
+            SESSIONS.add(route, sid)  # retirée plus bas si le serveur MCP répond 404
         busy = self.command == "POST" and bool(sid)
+        streaming = self.command == "GET" and bool(sid)
         if busy:
             SESSIONS.begin(route, sid)
-        upstream = http.client.HTTPConnection(host, port, timeout=30)
+        if streaming:
+            SESSIONS.stream(route, sid, 1)
+        upstream = None
         try:
             try:
+                upstream = connect(host, port)
                 upstream.request(self.command, self.path, body=body or None, headers=headers)
                 upstream.sock.settimeout(None)  # flux SSE : pas de délai d'inactivité
                 resp = upstream.getresponse()
-            except OSError:
+            except (OSError, http.client.HTTPException):
+                if returning:
+                    SESSIONS.remove(route, sid)
                 return self._json(502, {"error": "upstream_unavailable"})
             new_sid = (resp.getheader("Mcp-Session-Id") or "").strip()
             if opening and new_sid and resp.status < 400:
                 SESSIONS.add(route, new_sid)
-            elif sid and (resp.status == 404 or (self.command == "DELETE" and resp.status < 300)):
+            elif sid and (resp.status == 404 or (returning and resp.status >= 400) or (self.command == "DELETE" and resp.status < 300)):
                 SESSIONS.remove(route, sid)
             self._relay(resp)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True  # le client est parti
+        except (OSError, ValueError, http.client.HTTPException):
+            # Serveur MCP arrêté net en pleine réponse : on coupe, le client voit un flux incomplet et réessaie.
+            self.close_connection = True
         finally:
             if busy:
                 SESSIONS.end(route, sid)
-            upstream.close()
+            if streaming:
+                SESSIONS.stream(route, sid, -1)
+            if upstream:
+                upstream.close()
 
-    def _close_session(self, host: str, port: int, sid: str) -> None:
-        """Ferme une session côté serveur MCP (DELETE, comme le ferait le client)."""
+    def _close_session(self, route: str, host: str, port: int, sid: str) -> None:
+        """Ferme une session côté serveur MCP, sauf si un appel vient d'y commencer (409 : on la garde)."""
         conn = http.client.HTTPConnection(host, port, timeout=10)
         try:
-            conn.request("DELETE", self.path.split("?", 1)[0], headers={"Mcp-Session-Id": sid, "Host": f"{host}:{port}"})
+            conn.request("DELETE", self.path.split("?", 1)[0], headers={
+                "Mcp-Session-Id": sid, "Host": f"{host}:{port}", EVICT_HEADER: "1"})
             status = conn.getresponse().status
-            sys.stderr.write(f"plafond de {MAX_SESSIONS} sessions atteint : session inactive fermée ({status})\n")
+            if status == 409:
+                SESSIONS.add(route, sid)
+            sys.stderr.write(f"plafond de {MAX_SESSIONS} sessions atteint : session inactive "
+                             f"{'gardée, un appel commence' if status == 409 else 'fermée'} ({status})\n")
         except OSError as exc:
             sys.stderr.write(f"fermeture d'une session inactive impossible : {exc}\n")
         finally:

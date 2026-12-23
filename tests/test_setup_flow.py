@@ -5,7 +5,9 @@ Runs services/setup/app.py as a subprocess (standard library only, Python >= 3.1
 then drives the full flow: Cloudflare Access guard (signed JWT: forged, expired,
 wrong audience/issuer/key are refused), CSRF, OAuth client storage,
 Google login (state + PKCE S256 verified by the mock), callback, account lock,
-revocation, Bing key, restart signal (/data/.version) and file permissions.
+revocation, Bing key, restart signal (/data/.version) and file permissions, then
+several accounts: additional Google accounts and Bing keys, accounts.json manifest,
+and attacks: cookie tossing, ownership taken during a request, API key typed as a label.
 
     python3 tests/test_setup_flow.py
 """
@@ -48,11 +50,13 @@ GA = "https://www.googleapis.com/auth/analytics.readonly"
 # Mock Google / Bing
 # --------------------------------------------------------------------------- #
 class Mock:
-    codes: dict[str, dict] = {}       # code -> {challenge, redirect_uri}
+    codes: dict[str, dict] = {}       # code -> {challenge, redirect_uri[, email, delay]}
     tokens: dict[str, str] = {}       # access_token -> email
     revoked: list[str] = []
     email = OWNER
     give_refresh = True
+    revoke_response = (200, {})       # dict: sent as JSON, bytes: sent as is
+    revoke_delay = 0
     scope = f"openid email {GSC} {GA}"
 
 
@@ -61,7 +65,7 @@ class MockHandler(BaseHTTPRequestHandler):
         pass
 
     def _json(self, status, payload):
-        body = json.dumps(payload).encode()
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -87,15 +91,17 @@ class MockHandler(BaseHTTPRequestHandler):
             challenge = base64.urlsafe_b64encode(hashlib.sha256(form.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()
             if challenge != entry["challenge"]:
                 return self._json(400, {"error": "invalid_grant", "error_description": "PKCE mismatch"})
+            time.sleep(entry.get("delay", 0))
             access = "ya29." + secrets.token_hex(8)
-            Mock.tokens[access] = Mock.email
+            Mock.tokens[access] = entry.get("email", Mock.email)
             resp = {"access_token": access, "expires_in": 3599, "scope": Mock.scope, "token_type": "Bearer"}
             if Mock.give_refresh:
                 resp["refresh_token"] = "1//refresh-" + secrets.token_hex(6)
             return self._json(200, resp)
         if self.path == "/revoke":
             Mock.revoked.append(form.get("token", ""))
-            return self._json(200, {})
+            time.sleep(Mock.revoke_delay)
+            return self._json(*Mock.revoke_response)
         self._json(404, {})
 
     def do_GET(self):
@@ -126,12 +132,13 @@ def free_port() -> int:
 
 
 class Client:
-    def __init__(self, port: int, email: str | None = OWNER):
+    def __init__(self, port: int, email: str | None = OWNER, host: str | None = None):
         self.port, self.email, self.jar = port, email, {}
+        self.host = {"Host": host} if host else {}  # any host but localhost: https behind the tunnel
 
-    def req(self, method, path, form=None):
+    def req(self, method, path, form=None, **extra):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        headers = {}
+        headers = dict(self.host)
         if self.email:
             headers["Cf-Access-Jwt-Assertion"] = mint(KEY, self.email)
         if self.jar:
@@ -140,6 +147,7 @@ class Client:
         if form is not None:
             body = urllib.parse.urlencode(form)
             headers["Content-Type"] = "application/x-www-form-urlencoded"
+        headers.update({k.replace("_", "-"): v for k, v in extra.items()})
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         data = resp.read().decode()
@@ -168,12 +176,26 @@ class Client:
 
     def login(self):
         """Simulates the browser round trip through Google."""
-        status, headers, _ = self.req("GET", "/setup/login")
+        return self.google(self.req("GET", "/setup/login"))
+
+    def add(self, picked, before_callback=None, **form):
+        """Same round trip for an additional account: `picked` is chosen at Google."""
+        started = self.post("/setup/google-add", **form)
+        Mock.email = picked
+        try:
+            return self.google(started, before_callback)
+        finally:
+            Mock.email = OWNER
+
+    def google(self, started, before_callback=None):
+        status, headers, _ = started
         assert status == 303, status
         loc = urllib.parse.urlparse(headers["Location"])
         q = {k: v[0] for k, v in urllib.parse.parse_qs(loc.query).items()}
         code = "4/code-" + secrets.token_hex(6)
         Mock.codes[code] = {"challenge": q["code_challenge"], "redirect_uri": q["redirect_uri"]}
+        if before_callback:
+            before_callback()
         return q, self.req("GET", "/setup/callback?" + urllib.parse.urlencode({"state": q["state"], "code": code}))
 
 
@@ -190,6 +212,438 @@ def check(name, cond, detail=""):
 
 def mode(path):
     return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def short_id(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:12]
+
+
+def start_app(env, port):
+    proc = subprocess.Popen([sys.executable, APP], env=dict(env, PORT=str(port)), stderr=subprocess.PIPE, text=True)
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    return proc
+
+
+def test_accounts(c, data):
+    """Several Google accounts and Bing keys. Starts with the owner linked and no Bing key;
+    leaves one additional Google account and two Bing keys for the client change that follows."""
+    def path(*parts):
+        return os.path.join(data, *parts)
+
+    def read(*parts):
+        with open(path(*parts), encoding="utf-8") as fh:
+            return fh.read()
+
+    def token(*parts):
+        return json.loads(read(*parts))["refresh_token"]
+
+    def manifest():
+        return json.loads(read("accounts.json"))
+
+    def labels(kind):
+        return [a["label"] for a in manifest()[kind]]
+
+    cred = ("google", "authorized_user.json")
+    client1, client2 = "Client.One@example.net", "two@example.net"
+    id1, id2 = short_id(client1.lower()), short_id(client2)
+    file1, file2 = ("google", "accounts", f"{id1}.json"), ("google", "accounts", f"{id2}.json")
+    owner_entry = {"id": "primary", "label": OWNER, "file": "google/authorized_user.json"}
+    owner_token = token(*cred)
+
+    # --- Single account: manifest and page
+    check("manifest of a single-account install", manifest() == {"google": [owner_entry], "bing": []}, manifest())
+    _, _, body = c.req("GET", "/setup")
+    check("page offers to add a Google account once the owner is linked", "/setup/google-add" in body and "supplémentaire" not in body)
+
+    # --- Add flow
+    _, h, _ = c.post("/setup/google-add", csrf="wrong")
+    check("google-add with bad CSRF token refused", c.flash(h)[1] and "accounts.google.com" not in h["Location"], h["Location"])
+    st, _, _ = c.req("GET", "/setup/google-add")
+    check("google-add is POST only", st == 404, st)
+    st, _, _ = Client(c.port, email="someone@else.com").req("POST", "/setup/google-add", {"csrf": "x"})
+    check("google-add refused to another Access identity", st == 403, st)
+    v = read(".version")
+    q, (_, h, _) = c.add(client1)
+    msg, err = c.flash(h)
+    check("additional account linked", not err and client1 in msg, msg)
+    check("add flow asks which account, without login_hint", q["prompt"] == "select_account consent" and "login_hint" not in q, q)
+    au = json.loads(read(*file1))
+    check("additional credential: same authorized_user format, 0600 in a 0700 dir",
+          au["type"] == "authorized_user" and au["client_id"] == CLIENT_ID and mode(path(*file1)) == 0o600 and mode(path("google", "accounts")) == 0o700, au.keys())
+    cfg = json.loads(read("setup.json"))
+    check("owner and primary credential untouched by the add", cfg["google_account"] == OWNER and token(*cred) == owner_token, cfg["google_account"])
+    entry = cfg["extra_google_accounts"][0]
+    check("setup.json records the additional account", entry["id"] == id1 and entry["email"] == client1 and GA in entry["granted_scopes"] and entry["connected_at"], entry)
+    extra_entry = {"id": id1, "label": client1, "file": f"google/accounts/{id1}.json"}
+    check("manifest lists both, primary first, mode 0600", manifest()["google"] == [owner_entry, extra_entry] and mode(path("accounts.json")) == 0o600, manifest())
+    check("restart signalled after the add", read(".version") != v)
+
+    # --- The ordinary login keeps refusing a foreign account
+    Mock.email = client2
+    before = len(Mock.revoked)
+    _, (_, h, _) = c.login()
+    check("foreign account outside add mode still refused and revoked", c.flash(h)[1] and len(Mock.revoked) == before + 1 and not os.path.exists(path(*file2)), c.flash(h))
+    q, _ = c.login()
+    _, h, _ = c.req("GET", "/setup/callback?" + urllib.parse.urlencode({"state": q["state"], "code": "x", "add": "1", "mode": "add"}))
+    check("add mode cannot be requested through the callback URL", c.flash(h)[1] and not os.path.exists(path(*file2)), c.flash(h))
+    Mock.email = client1
+    before, kept = len(Mock.revoked), token(*file1)
+    _, (_, h, _) = c.login()
+    check("ordinary login with a linked additional account: refused, its access is not revoked",
+          c.flash(h)[1] and len(Mock.revoked) == before and token(*file1) == kept and token(*cred) == owner_token, c.flash(h))
+    Mock.email = OWNER
+
+    # --- Same account again, owner in add mode
+    Mock.scope = f"openid email {GSC}"
+    q, _ = c.add(client1.upper(), email=client1)
+    check("reconnecting a known account passes login_hint", q.get("login_hint") == client1, q)
+    check("no duplicate when an account is added again", len(manifest()["google"]) == 2 and token(*file1) != kept, manifest())
+    _, _, body = c.req("GET", "/setup")
+    check("missing scopes flagged for the additional account", "manquantes" in body and "analytics.readonly" in body.split("supplémentaire", 1)[1])
+    Mock.scope = f"openid email {GSC} {GA}"
+    c.add(client1)
+    _, h, _ = c.post("/setup/google-add", email="unknown@example.net")
+    check("login_hint limited to known accounts", c.flash(h)[1], h["Location"])
+    c.add(OWNER.upper())
+    check("owner in add mode refreshes the primary", token(*cred) != owner_token and len(manifest()["google"]) == 2 and not os.path.exists(path("google", "accounts", f"{short_id(OWNER)}.json")), manifest())
+    owner_token = token(*cred)
+
+    # --- Individual disconnect
+    c.add(client2)
+    check("third account linked", [a["id"] for a in manifest()["google"]] == ["primary", id1, id2], manifest())
+    _, _, body = c.req("GET", "/setup")
+    check("page lists every account", client1 in body and client2 in body and body.count("Compte supplémentaire") == 2)
+    check("page shows no token", not any(t in body for t in (token(*cred), token(*file1), token(*file2))))
+    state = {f: read(f) for f in ("setup.json", ".version", "accounts.json")}
+    victims = [cred, file1, file2]
+    for bad in ("../authorized_user", f"../accounts/{id1}", f"{id1}.json", f"{id1}\n", id1.upper(), "0" * 12, "", "primary/"):
+        _, h, _ = c.post("/setup/google-disconnect", id=bad)
+        check(f"google-disconnect refuses id {bad!r}", c.flash(h)[1] and all(os.path.exists(path(*f)) for f in victims) and all(read(f) == v for f, v in state.items()), c.flash(h))
+    _, h, _ = c.post("/setup/google-disconnect", id=id1, csrf="wrong")
+    check("google-disconnect of an additional account needs CSRF", c.flash(h)[1] and os.path.exists(path(*file1)))
+    t1, before = token(*file1), len(Mock.revoked)
+    _, h, _ = c.post("/setup/google-disconnect", id=id1)
+    check("individual disconnect revokes only that token", Mock.revoked[before:] == [t1] and not os.path.exists(path(*file1)) and token(*cred) == owner_token and os.path.exists(path(*file2)), c.flash(h))
+    check("manifest and setup.json follow the disconnect", [a["id"] for a in manifest()["google"]] == ["primary", id2] and [a["id"] for a in json.loads(read("setup.json"))["extra_google_accounts"]] == [id2], manifest())
+    c.add(client1)
+    Mock.revoke_response = (503, {"error": "unavailable"})
+    _, h, _ = c.post("/setup/google-disconnect", id=id1)
+    check("failed revocation is reported, token deleted anyway", c.flash(h)[1] and "non confirmée" in c.flash(h)[0] and not os.path.exists(path(*file1)), c.flash(h))
+    Mock.revoke_response = (400, {"error": "invalid_token"})
+    c.add(client1)
+    _, h, _ = c.post("/setup/google-disconnect", id=id1)
+    check("token already revoked at Google counts as revoked", not c.flash(h)[1], c.flash(h))
+    Mock.revoke_response = (200, {})
+
+    # --- Primary disconnected: additional accounts keep working, none can be added
+    before = len(Mock.revoked)
+    _, (_, h, _) = c.add(client1, before_callback=lambda: c.post("/setup/google-disconnect"))
+    check("primary disconnected during an add: refused and revoked", c.flash(h)[1] and not os.path.exists(path(*file1)) and Mock.revoked[before] == owner_token and len(Mock.revoked) == before + 2, c.flash(h))
+    check("primary disconnect keeps owner and additional account", json.loads(read("setup.json"))["google_account"].lower() == OWNER and [a["id"] for a in manifest()["google"]] == [id2] and os.path.exists(path(*file2)), manifest())
+    _, h, _ = c.post("/setup/google-add")
+    check("add refused while the primary is disconnected", c.flash(h)[1] and "accounts.google.com" not in h["Location"], h["Location"])
+    st, _, _ = Client(c.port, email=client2).req("GET", "/setup")
+    check("an additional account gives no access to /setup", st == 403, st)
+    c.login()
+    check("primary reconnected in first position", [a["id"] for a in manifest()["google"]] == ["primary", id2], manifest())
+
+    # --- Bing: several keys
+    k1, k2, k3 = GOOD_BING_KEY, "SECONDKEY0123456789ABCD", "THIRDKEY0123456789ABCDE"
+    b2 = short_id(k2)
+    _, h, _ = c.post("/setup/bing-add", bing_api_key="bad key!")
+    check("bing-add rejects a malformed key", c.flash(h)[1] and manifest()["bing"] == [], c.flash(h))
+    c.post("/setup/bing-add", bing_api_key=k1)
+    check("first added key becomes the primary", manifest()["bing"] == [{"id": "primary", "label": "Bing 1", "file": "bing_api_key"}] and read("bing_api_key") == k1, manifest())
+    _, h, _ = c.post("/setup/bing-add", bing_api_key=k2, label="  Client\t<b>X</b>\u202e\x00  ")
+    check("second key stored apart, label cleaned", manifest()["bing"][1] == {"id": b2, "label": "Client <b>X</b>", "file": f"bing_keys/{b2}"} and read("bing_keys", b2) == k2 and read("bing_api_key") == k1, manifest())
+    check("additional Bing key: 0600 in a 0700 dir", mode(path("bing_keys", b2)) == 0o600 and mode(path("bing_keys")) == 0o700)
+    _, _, body = c.req("GET", "/setup")
+    check("labels escaped, keys never shown in full", "&lt;b&gt;X" in body and "<b>X</b>" not in body and k1 not in body and k2 not in body and k2[-4:] in body)
+    check("manifest contains no secret", not any(x in read("accounts.json") for x in (k1, k2, CLIENT_SECRET, "1//")))
+    c.post("/setup/bing-add", bing_api_key=k2)
+    c.post("/setup/bing-add", bing_api_key=k1)
+    check("known keys are not duplicated, labels kept", labels("bing") == ["Bing 1", "Client <b>X</b>"] and os.listdir(path("bing_keys")) == [b2], manifest())
+    c.post("/setup/bing-add", bing_api_key=k3)
+    check("default label", labels("bing") == ["Bing 1", "Client <b>X</b>", "Bing 2"], manifest())
+    c.post("/setup/bing-add", bing_api_key=k3, label="cLIENT <B>x</b>")
+    c.post("/setup/bing", id=b2, label=OWNER.upper())
+    check("labels unique across Google and Bing, ignoring case", labels("bing") == ["Bing 1", OWNER.upper() + " (2)", "cLIENT <B>x</b> (2)"], manifest())
+    c.post("/setup/bing", id=b2, label="é" * 200)
+    check("label length bounded", labels("bing")[1] == "é" * 40, manifest())
+    _, h, _ = c.post("/setup/bing-add", bing_api_key=k3, label=f"key {k3}")
+    check("a key pasted as its own label is refused", c.flash(h)[1] and k3 not in h["Location"] and k3 not in read("setup.json") and k3 not in read("accounts.json"))
+    _, h, _ = c.post("/setup/bing", id=b2, label=" ")
+    check("renaming to an empty label refused", c.flash(h)[1] and labels("bing")[1] == "é" * 40, c.flash(h))
+    c.post("/setup/bing", label="Main site", bing_api_key="")
+    check("primary renamed without typing the key again", labels("bing")[0] == "Main site" and read("bing_api_key") == k1, manifest())
+    k4 = "FOURTHKEY0123456789ABCD"
+    c.post("/setup/bing", bing_api_key=k4)
+    check("plain save replaces the primary key only", read("bing_api_key") == k4 and len(manifest()["bing"]) == 3 and labels("bing")[0] == "Main site", manifest())
+    c.post("/setup/bing", bing_api_key=k2)
+    check("plain save of an additional key moves it, no duplicate", read("bing_api_key") == k2 and [a["id"] for a in manifest()["bing"]] == ["primary", short_id(k3)] and not os.path.exists(path("bing_keys", b2)), manifest())
+    c.post("/setup/bing-add", bing_api_key=k1, label="Client Y")
+    b1, state = short_id(k1), {f: read(f) for f in ("setup.json", ".version", "accounts.json")}
+    for bad in ("../bing_api_key", f"../bing_keys/{b1}", "../setup.json", "primary", "", "0" * 12):
+        _, h, _ = c.post("/setup/bing", id=bad, delete="1")
+        check(f"bing deletion refuses id {bad!r}", c.flash(h)[1] and all(read(f) == v for f, v in state.items()) and os.path.exists(path("bing_api_key")), c.flash(h))
+    c.post("/setup/bing", id=short_id(k3), delete="1")
+    check("additional Bing key deleted alone", [a["id"] for a in manifest()["bing"]] == ["primary", b1] and os.listdir(path("bing_keys")) == [b1], manifest())
+    c.post("/setup/bing", delete="1")
+    check("legacy delete=1 removes the primary only", not os.path.exists(path("bing_api_key")) and [a["id"] for a in manifest()["bing"]] == [b1], manifest())
+    c.post("/setup/bing", bing_api_key=k4)
+
+
+def test_security(env):
+    """Attacks by another subdomain of the same domain, or by a colleague let in by Access."""
+    proc = None
+    colleague = "colleague@example.com"
+    logs = []
+
+    def launch():
+        nonlocal proc
+        if proc:
+            stop()
+        data, port = tempfile.mkdtemp(prefix="seo-sec-"), free_port()
+        proc = start_app(dict(env, DATA_DIR=data, SETUP_CLIENT_TIMEOUT="2"), port)
+        c = Client(port)
+        c.post("/setup/google-client", client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
+        return c, lambda *parts: os.path.join(data, *parts)
+
+    def stop():
+        proc.kill()
+        logs.append(proc.communicate()[1])
+
+    def read(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def authorize(c, path="/setup/login", **code):
+        """Starts a login, returns the callback URL that Google would redirect to."""
+        _, h, _ = c.req("GET", path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(h["Location"]).query).items()}
+        code_id = "4/code-" + secrets.token_hex(6)
+        Mock.codes[code_id] = {"challenge": q["code_challenge"], "redirect_uri": q["redirect_uri"], **code}
+        return "/setup/callback?" + urllib.parse.urlencode({"state": q["state"], "code": code_id})
+
+    def hold(c, path, **form):
+        """Sends a POST without the last byte of its body; the returned function completes it."""
+        body = urllib.parse.urlencode({"csrf": c.csrf(), **form}).encode()
+        s = socket.create_connection(("127.0.0.1", c.port), timeout=10)
+        s.sendall(f"POST {path} HTTP/1.1\r\nHost: localhost\r\nCf-Access-Jwt-Assertion: {mint(KEY, c.email)}\r\n"
+                  f"Cookie: setup_csrf={c.csrf()}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body[:-1])
+
+        def finish():
+            s.sendall(body[-1:])
+            return s.recv(4096).split(b"\r\n")[0].decode()
+        finish.socket = s
+        return finish
+
+    try:
+        # --- CSRF: cookies planted by a sibling subdomain (Domain=example.com)
+        c, path = launch()
+        c.login()
+        cred = path("google", "authorized_user.json")
+        forged = {"csrf": "A" * 32}
+        for site in ("same-site", "cross-site", "none"):
+            st, _, _ = c.req("POST", "/setup/google-disconnect", {"csrf": c.csrf()}, Sec_Fetch_Site=site)
+            check(f"POST with Sec-Fetch-Site: {site} refused even with a valid CSRF token", st == 403 and os.path.exists(cred), st)
+        c.req("POST", "/setup/google-disconnect", forged, Cookie=f"setup_csrf={c.csrf()}; setup_csrf={'A' * 32}")
+        check("second CSRF cookie refused (http)", os.path.exists(cred))
+        web = Client(c.port, host="seo.example.com")
+        _, h, _ = web.req("GET", "/setup")
+        check("https: CSRF cookie is __Host-, Secure, Path=/, no Domain", h["Set-Cookie"].startswith("__Host-setup_csrf=") and "; Path=/;" in h["Set-Cookie"]
+              and "; Secure" in h["Set-Cookie"] and "Domain" not in h["Set-Cookie"], h["Set-Cookie"])
+        real = web.jar["__Host-setup_csrf"]
+        for name, planted in (("without the prefix", "setup_csrf={}"), ("smuggled in another cookie", "a=1 __Host-setup_csrf={}"),
+                              ("quoted", 'a="1" __Host-setup_csrf={}'), ("duplicated", "__Host-setup_csrf={}")):
+            planted = planted.format("A" * 32)
+            for jar in (planted, f"__Host-setup_csrf={real}; {planted}", f"{planted}; __Host-setup_csrf={real}"):
+                if jar != "__Host-setup_csrf=" + "A" * 32:  # a browser never accepts that one from a sibling
+                    web.req("POST", "/setup/google-disconnect", forged, Cookie=jar)
+            check(f"https: planted CSRF cookie refused ({name})", os.path.exists(cred))
+        _, h, _ = c.req("GET", "/setup", Cookie='setup_csrf="a\\015\\012X-Injected: 1"')
+        check("CSRF cookie value cannot inject a header", h.get("X-Injected") is None and "X-Injected" not in h["Set-Cookie"], h["Set-Cookie"])
+        st, _, _ = c.req("POST", "/setup/google-disconnect", {"csrf": "é"})
+        check("non-ASCII CSRF token refused cleanly", st == 303 and os.path.exists(cred), st)
+        old = read(cred)
+        callback = authorize(web, email=OWNER)
+        state = urllib.parse.parse_qs(callback.split("?")[1])["state"][0]
+        check("https: OAuth state cookie is __Host-", web.jar.get("__Host-setup_oauth") == state, web.jar)
+        other = Client(c.port, host="seo.example.com")
+        for planted in (f"setup_oauth={state}", f"a=1 __Host-setup_oauth={state}"):
+            _, h, _ = other.req("GET", callback, Cookie=planted)
+            callback = authorize(web, email=OWNER)
+            state = urllib.parse.parse_qs(callback.split("?")[1])["state"][0]
+            check(f"https: planted OAuth state cookie refused ({planted.split('=')[0]})", c.flash(h)[1] and read(cred) == old, c.flash(h))
+        _, h, _ = web.req("GET", callback)
+        check("https: login works with the __Host- cookies", not web.flash(h)[1] and read(cred) != old and "__Host-setup_oauth" not in web.jar, web.flash(h))
+        _, h, _ = web.req("POST", "/setup/bing", {"csrf": web.jar["__Host-setup_csrf"], "bing_api_key": GOOD_BING_KEY}, Sec_Fetch_Site="same-origin")
+        check("https: same-origin form accepted", not web.flash(h)[1] and os.path.exists(path("bing_api_key")), web.flash(h))
+
+        # --- Revocation answers that cannot be parsed
+        for name, answer in (("200 with a text body", (200, b"OK")), ("400 with a JSON list", (400, [])), ("invalid UTF-8", (200, b"\xff\xfe"))):
+            c.add("client@example.net")
+            extra = path("google", "accounts", f"{short_id('client@example.net')}.json")
+            linked = os.path.exists(extra)
+            Mock.revoke_response = answer
+            try:
+                st, h, _ = c.post("/setup/google-disconnect", id=short_id("client@example.net"))
+            except http.client.HTTPException as exc:
+                st = repr(exc)
+            Mock.revoke_response = (200, {})
+            check(f"disconnect deletes the credential when Google answers {name}", linked and st == 303 and not os.path.exists(extra) and "client@" not in read(path("accounts.json")), st)
+
+        # --- API key typed in the label field
+        hexkey, longkey = "0123456789abcdef0123456789ABCDEF", "Zz" * 11 + "42"
+        files = ("setup.json", "accounts.json", ".version", "bing_api_key")
+        c.post("/setup/bing-add", bing_api_key="SECONDKEY0123456789ABCD", label="Client X")
+        b2 = short_id("SECONDKEY0123456789ABCD")
+        before = [read(path(f)) for f in files]
+        spaced = " ".join(hexkey[i:i + 8] for i in range(0, 32, 8))
+        for label in (hexkey, longkey, "abcdefghijklmnopqrstuvwxyz", f"Client {hexkey}", f"key:{longkey}", spaced, hexkey[:9] + "\u200b" + hexkey[9:], "SECONDKEY0123456789ABCD"):
+            for url, form in (("/setup/bing", {"bing_api_key": ""}), ("/setup/bing", {"id": b2}), ("/setup/bing", {"bing_api_key": "OTHERKEY0123456789"}), ("/setup/bing-add", {"bing_api_key": "OTHERKEY0123456789"})):
+                _, h, _ = c.post(url, label=label, **form)
+                where = urllib.parse.unquote_plus(h["Location"])
+                if not c.flash(h)[1] or label in where or [read(path(f)) for f in files] != before:
+                    break
+            else:
+                continue
+            check(f"label that looks like a key refused: {label!r} on {url} {form}", False, where)
+            break
+        else:
+            check("labels that look like a key refused everywhere, nothing written, value not echoed", True)
+        _, h, _ = c.post("/setup/bing", id=b2, label="ladbrokegrovedungeonsuite-example.com")
+        check("long domain name accepted as label", not c.flash(h)[1] and "ladbrokegrovedungeonsuite" in read(path("accounts.json")), c.flash(h))
+
+        # --- Ownership taken while a request is in progress
+        writers = (("OAuth client", "/setup/google-client", {"client_id": "evil-1.apps.googleusercontent.com", "client_secret": "evil"}),
+                   ("Google disconnect", "/setup/google-disconnect", {}),
+                   ("Bing key", "/setup/bing", {"bing_api_key": "EVILKEY0123456789"}), ("Bing deletion", "/setup/bing", {"delete": "1"}),
+                   ("Bing addition", "/setup/bing-add", {"bing_api_key": "EVILKEY0123456789"}),
+                   ("Bing label", "/setup/bing", {"id": b2, "label": "evil"}))
+        for name, url, form in writers:
+            c, path = launch()
+            finish = hold(Client(c.port, email=colleague), url, **form)
+            time.sleep(0.2)
+            c.login()
+            c.post("/setup/bing", bing_api_key=GOOD_BING_KEY)
+            before = [read(path(f)) for f in files]
+            status = finish()
+            time.sleep(0.2)
+            check(f"held POST refused once another owner is linked ({name})", " 403 " in status and [read(path(f)) for f in files] == before
+                  and os.path.exists(path("google", "authorized_user.json")), status)
+
+        # Same, once past the access check: each request waits for the write lock, held by a slow
+        # revocation, and the owner appears in setup.json before the lock is released.
+        c, path = launch()
+        rivals = [(name, url, form, Client(c.port, email=colleague)) for name, url, form in writers]
+        for *_, rival in rivals:
+            rival.csrf()
+        os.makedirs(path("google"), exist_ok=True)
+        with open(path("google", "authorized_user.json"), "w") as fh:
+            json.dump({"refresh_token": "1//refresh-leftover"}, fh)
+        Mock.revoke_delay, answers = 1.5, {}
+        threads = [threading.Thread(target=c.post, args=("/setup/google-disconnect",))]
+        threads += [threading.Thread(target=lambda n=n, u=u, f=f, r=r: answers.update({n: r.post(u, **f)[0]})) for n, u, f, r in rivals]
+        for i, thread in enumerate(threads):
+            thread.start()
+            time.sleep(0.5 if i == 0 else 0.05)
+        waiting = not answers
+        cfg = dict(json.loads(read(path("setup.json"))), google_account=OWNER)
+        with open(path("setup.json"), "w") as fh:
+            json.dump(cfg, fh)
+        for thread in threads:
+            thread.join()
+        Mock.revoke_delay = 0
+        check("ownership checked again under the write lock, by every action", waiting and answers == {n: 403 for n, *_ in writers}
+              and json.loads(read(path("setup.json"))) == cfg and not os.path.exists(path("bing_api_key")), answers)
+
+        c, path = launch()
+        rival = Client(c.port, email=colleague)
+        callback, answers = authorize(rival, email=colleague, delay=1), []
+        slow = threading.Thread(target=lambda: answers.append(rival.req("GET", callback)))
+        slow.start()
+        time.sleep(0.3)
+        c.login()
+        owner_files, before = [read(path(f)) for f in files[:3]], len(Mock.revoked)
+        slow.join()
+        check("slow first login cannot replace the owner linked meanwhile, its token is revoked", answers[0][0] == 403 and len(Mock.revoked) == before + 1
+              and [read(path(f)) for f in files[:3]] == owner_files and json.loads(read(path("setup.json")))["google_account"] == OWNER, answers[0][0])
+
+        c, path = launch()
+        rival = Client(c.port, email=colleague)
+        callback, answers = authorize(rival, email=OWNER, delay=1), []
+        slow = threading.Thread(target=lambda: answers.append(rival.req("GET", callback)))
+        slow.start()
+        time.sleep(0.3)
+        c.login()
+        before = len(Mock.revoked)
+        slow.join()
+        check("refused token of an account linked meanwhile is not revoked (it would cut the link)", answers[0][0] == 403 and len(Mock.revoked) == before, (answers[0][0], Mock.revoked[before:]))
+
+        c, path = launch()
+        rival = Client(c.port, email=colleague)
+        callback = authorize(rival, email=OWNER)
+        c.jar["setup_oauth"] = rival.jar["setup_oauth"]
+        _, h, _ = c.req("GET", callback)
+        check("OAuth state started by another Access identity refused", c.flash(h)[1] and not os.path.exists(path("google", "authorized_user.json")), c.flash(h))
+
+        # --- Slow clients (SETUP_CLIENT_TIMEOUT=2)
+        finish = hold(c, "/setup/bing", bing_api_key=GOOD_BING_KEY)
+        started = time.monotonic()
+        closed = finish.socket.recv(100) == b""
+        check("connection closed when the body never arrives", closed and time.monotonic() - started < 5, time.monotonic() - started)
+        cut = hold(c, "/setup/bing", bing_api_key=GOOD_BING_KEY, padding="x" * 100).socket
+        cut.shutdown(socket.SHUT_WR)
+        cut.recv(4096)
+        s = socket.create_connection(("127.0.0.1", c.port), timeout=10)
+        s.sendall(b"POST /setup/bing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n")
+        started = time.monotonic()
+        try:
+            while time.monotonic() - started < 8:
+                s.sendall(b"x")
+                time.sleep(0.3)
+        except OSError:
+            pass
+        check("connection closed when the body trickles in", time.monotonic() - started < 5, time.monotonic() - started)
+        time.sleep(0.2)
+        check("truncated body changes nothing", not os.path.exists(path("bing_api_key")))
+    finally:
+        if proc:
+            stop()
+    text = "".join(logs)
+    check("no key in the logs, no unhandled error", "Traceback" not in text and not any(k in text for k in (hexkey, longkey, GOOD_BING_KEY)), text[-1500:])
+
+
+def test_legacy(env, port):
+    """Install made before accounts.json existed: nothing to migrate."""
+    data = tempfile.mkdtemp(prefix="seo-legacy-")
+    os.makedirs(os.path.join(data, "google"))
+    cred = os.path.join(data, "google", "authorized_user.json")
+    cfg = {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "google_account": OWNER, "granted_scopes": [GSC, GA], "connected_at": "2026-01-01 00:00 UTC"}
+    for path, content in ((os.path.join(data, "setup.json"), json.dumps(cfg)), (cred, json.dumps({"refresh_token": "1//refresh-legacy"})),
+                          (os.path.join(data, "bing_api_key"), GOOD_BING_KEY), (os.path.join(data, ".version"), "1\n")):
+        with open(path, "w") as fh:
+            fh.write(content)
+    proc = start_app(dict(env, DATA_DIR=data), port)
+    try:
+        c = Client(port)
+        st, _, body = c.req("GET", "/setup")
+        check("legacy install: page renders with both accounts", st == 200 and OWNER in body and "enregistrée" in body and "manquantes" not in body, st)
+        check("legacy install: reading writes nothing", not os.path.exists(os.path.join(data, "accounts.json")) and open(os.path.join(data, ".version")).read() == "1\n")
+        _, (_, h, _) = c.add("client@example.net")
+        manifest = json.load(open(os.path.join(data, "accounts.json")))
+        check("legacy install: an account can be added", [a["label"] for a in manifest["google"]] == [OWNER, "client@example.net"]
+              and manifest["bing"] == [{"id": "primary", "label": "Bing 1", "file": "bing_api_key"}], manifest)
+        check("legacy install: primary files unchanged", json.load(open(cred))["refresh_token"] == "1//refresh-legacy" and open(os.path.join(data, "bing_api_key")).read() == GOOD_BING_KEY)
+    finally:
+        proc.kill()
+        proc.communicate()
 
 
 def main() -> int:
@@ -285,6 +739,8 @@ def main() -> int:
         # --- Login before client configured
         st, h, _ = c.req("GET", "/setup/login")
         check("login refused before client configured", "err=" in h.get("Location", ""), h.get("Location"))
+        st, h, _ = c.post("/setup/google-add")
+        check("google-add refused before any owner is bound", c.flash(h)[1] and "accounts.google.com" not in h["Location"], h["Location"])
 
         # --- OAuth client
         st, h, _ = c.post("/setup/google-client", client_id="not-a-client", client_secret="x")
@@ -298,6 +754,9 @@ def main() -> int:
         check("setup.json stores client, mode 0600", cfg["client_id"] == CLIENT_ID and mode(os.path.join(data, "setup.json")) == 0o600, oct(mode(os.path.join(data, "setup.json"))))
         st, h, _ = c.post("/setup/google-client", client_id=CLIENT_ID, client_secret="")
         check("empty secret keeps the stored one", not c.flash(h)[1] and json.load(open(os.path.join(data, "setup.json")))["client_secret"] == CLIENT_SECRET)
+
+        st, h, _ = c.post("/setup/google-add")
+        check("google-add refused before the primary account is linked", c.flash(h)[1] and "accounts.google.com" not in h["Location"], h["Location"])
 
         # --- Google login: authorization request
         st, h, _ = c.req("GET", "/setup/login")
@@ -384,16 +843,31 @@ def main() -> int:
         st, h, _ = c.post("/setup/bing", delete="1")
         check("Bing key deletion", not os.path.exists(bing))
 
+        # --- Several accounts
+        test_accounts(c, data)
+        extra_files = [os.path.join(data, "google", "accounts", f) for f in os.listdir(os.path.join(data, "google", "accounts"))]
+
         # --- Client change invalidates the token
         st, h, _ = c.post("/setup/google-client", client_id="999-other.apps.googleusercontent.com", client_secret="GOCSPX-other")
         check("changing OAuth client removes old token and asks to reconnect", "Reconnectez" in c.flash(h)[0] and not os.path.exists(cred), c.flash(h))
+        manifest = json.load(open(os.path.join(data, "accounts.json")))
+        check("changing OAuth client removes additional Google tokens too, Bing keys stay", len(extra_files) == 1 and not os.path.exists(extra_files[0])
+              and manifest["google"] == [] and len(manifest["bing"]) == 2, manifest)
+        st, _, body = c.req("GET", "/setup")
+        check("additional account still listed, to reconnect", "two@example.net" in body and "à reconnecter" in body)
         json.dump(dict(json.load(open(os.path.join(data, "setup.json"))), client_id=CLIENT_ID, client_secret=CLIENT_SECRET), open(os.path.join(data, "setup.json"), "w"))
         c.login()
+
+        c.add("two@example.net", email="two@example.net")
+        check("additional account reconnected after the client change", [os.path.exists(f) for f in extra_files] == [True])
 
         # --- Disconnect
         refresh = json.load(open(cred))["refresh_token"]
         st, h, _ = c.post("/setup/google-disconnect")
         check("disconnect revokes and deletes token", refresh in Mock.revoked and not os.path.exists(cred), c.flash(h))
+
+        test_legacy(env, free_port())
+        test_security(env)
 
         # --- Logs never contain the OAuth code or secrets
         proc.terminate()
