@@ -79,7 +79,7 @@ BING_SITES_URL = _E("SETUP_BING_SITES_URL", "https://ssl.bing.com/webmaster/api.
 
 # Jeton du tunnel, lu ici seulement pour savoir quel tunnel de quel compte Cloudflare sert cette page.
 TUNNEL_TOKEN = _E("CLOUDFLARE_TUNNEL_TOKEN", "")
-GATE_SERVICE = "http://gate:8080"
+GATE_SERVICE = "http://gate:8080"  # autre adresse si cloudflared tourne hors de la stack : voir with_gate_routes
 GATE_PREFIXES = ("gsc-bing", "ga4", "google-ads")
 CF_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{30,200}")
 HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(:\d{1,5})?$")
@@ -401,19 +401,22 @@ def with_gate_routes(ingress: list[dict], host: str) -> tuple[list[dict], list[s
     ours = [rule for rule in ingress if str(rule.get("hostname") or "").lower() == host]
     if not ours:
         raise TunnelError(f"Ce tunnel n'a aucune route pour {host} : ce n'est pas lui qui sert cette page. Rien n'a été modifié.")
-    to_gate = [rule for rule in ours if str(rule.get("service", "")).rstrip("/") == GATE_SERVICE]
+    # Le service qui reçoit déjà un connecteur est gate, quelle que soit son adresse (ex. http://localhost:8021).
+    served = [ingress[index] for index in (first_rule(ingress, host, f"/{prefix}/mcp") for prefix in GATE_PREFIXES[:2]) if index < len(ingress)]
+    to_gate = [rule for rule in served if rule in ours and rule.get("path") and str(rule.get("service", "")).startswith("http://")]
+    gate = str(to_gate[0]["service"]).rstrip("/") if to_gate else GATE_SERVICE
     # Même protection Access que les routes existantes (originRequest.access).
     origin = (to_gate or ours)[0].get("originRequest")
     ingress, added, elsewhere = list(ingress), [], []
     for prefix in GATE_PREFIXES:
         index = first_rule(ingress, host, f"/{prefix}/mcp")
         rule = ingress[index] if index < len(ingress) else {}
-        if str(rule.get("service", "")).rstrip("/") == GATE_SERVICE:
+        if str(rule.get("service", "")).rstrip("/") == gate:
             continue
         if rule.get("path") and rule in ours:
             elsewhere.append(f"^/{prefix}/")
             continue
-        new = {"hostname": host, "path": f"^/{prefix}/", "service": GATE_SERVICE}
+        new = {"hostname": host, "path": f"^/{prefix}/", "service": gate}
         ingress.insert(index, {**new, "originRequest": origin} if origin else new)
         added.append(f"^/{prefix}/")
     return ingress, added, elsewhere
@@ -853,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
         host = base.split("//", 1)[1].split(":")[0].lower()
         routes = cfg.get("tunnel_routes") or {}
         checked = f"<p class='ok'>Routes en place, vérifiées le {esc(routes.get('at', '?'))}.</p>" if routes.get("host") == host and not routes.get("elsewhere") else ""
-        manual = f"""<p>Dans Cloudflare → <i>Networking → Tunnels</i> → votre tunnel → <i>Routes</i>, chaque connecteur a besoin d'une route sur <code>{esc(host)}</code> vers <code>{GATE_SERVICE}</code>, placée avant une éventuelle route sans chemin :</p>
+        manual = f"""<p>Dans Cloudflare → <i>Networking → Tunnels</i> → votre tunnel → <i>Routes</i>, chaque connecteur a besoin d'une route sur <code>{esc(host)}</code> vers le même service que vos autres connecteurs (<code>{GATE_SERVICE}</code> par défaut), placée avant une éventuelle route sans chemin :</p>
 <ul>{''.join(f'<li><code>^/{prefix}/</code></li>' for prefix in GATE_PREFIXES)}</ul>"""
         automatic = f"""<p class="soft">Créez un <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">jeton API Cloudflare</a> personnalisé avec une seule autorisation : <b>Compte → Cloudflare Tunnel → Modifier</b>. Seules les routes absentes sont ajoutées. Le jeton sert une fois et n'est pas enregistré.</p>
 <form method="post" action="/setup/tunnel-routes">{hidden}<div><label for="cft">Jeton API Cloudflare</label><input id="cft" type="password" name="cloudflare_token" autocomplete="off" required></div>

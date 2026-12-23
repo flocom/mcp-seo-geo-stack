@@ -681,6 +681,13 @@ def test_tunnel_routes(env, port):
         check("tunnel: route placed before one that would catch it", Mock.tunnel["config"]["ingress"][2:4] == [gate("google-ads"), everything], Mock.tunnel)
         run([gate("gsc-bing"), gate("ga4"), {"hostname": "*.example.com", "service": "http://x"}, last])
         check("tunnel: same before a wildcard host", Mock.tunnel["config"]["ingress"][2] == gate("google-ads"), Mock.tunnel)
+        outside = [{**setup_rule, "service": "http://localhost:8019"}, {"hostname": host, "path": "^/(gsc-bing|ga4)/", "service": "http://localhost:8021", "originRequest": access},
+                   {"hostname": host, "service": "http_status:404"}, last]
+        msg, err = run(outside)
+        check("tunnel: cloudflared outside the stack: same address as the existing connectors", not err and Mock.tunnel["config"]["ingress"] == [
+            *outside[:2], {**gate("google-ads"), "service": "http://localhost:8021"}, *outside[2:]] and "ailleurs" not in msg and "autre service" not in msg, (msg, Mock.tunnel))
+        run([outside[0], {**outside[1], "path": "^/(gsc-bing|ga4|google-ads)/"}, *outside[2:]])
+        check("tunnel: one route for all connectors is recognised", not Mock.tunnel_puts)
         custom = {"hostname": host, "path": "/google-ads", "service": "http://mine:9"}
         msg, err = run([gate("gsc-bing"), gate("ga4"), custom, last])
         check("tunnel: a route the owner sent elsewhere is left alone and reported", not err and not Mock.tunnel_puts and "^/google-ads/" in msg, msg)
