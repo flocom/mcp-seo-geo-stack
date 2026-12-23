@@ -241,18 +241,21 @@ grep -q '"run_report"' <<< "$(mcp_tools /ga4/mcp "$sid_a")" || fail "ga4: sessio
 ok "MCP sessions opened before the restart still work"
 
 echo "== Several Google accounts and Bing keys"
-check_account_param() { # path label...: every tool has an optional `account`, whose enum holds the labels
+check_account_param() { # path label...: every tool has an optional `account` listing all the labels
+  # (or only the Google ones, for tools that never use Bing, such as AdSense)
   local path=$1 sid out; shift
   sid=$(mcp_open "$path") && out=$(mcp_tools "$path" "$sid") || return 1
   python3 -c '
 import json, sys
 msgs = [json.loads(l[5:]) for l in sys.stdin if l.startswith("data:") and l[5:].strip()]
 tools = next(m for m in msgs if m.get("id") == 2)["result"]["tools"]
+labels = set(sys.argv[1:])
+google = {label for label in labels if "@" in label}
 bad = []
 for t in tools:
     s = t["inputSchema"]
     a = s.get("properties", {}).get("account", {})
-    if a.get("type") != "string" or not set(sys.argv[1:]) <= set(a.get("enum", [])) or "account" in s.get("required", []):
+    if a.get("type") != "string" or set(a.get("enum", [])) not in ([labels] if t["name"] == "sites_list" else [labels, google]) or "account" in s.get("required", []):
         bad.append(t["name"])
 sys.exit(f"account parameter missing or wrong on: {bad}" if bad or not tools else 0)' "$@" <<< "$out"
 }
