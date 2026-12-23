@@ -805,6 +805,9 @@ def main() -> int:
         check("oauth cookie cleared after callback", "setup_oauth" not in c.jar, c.jar)
         st, _, body = c.req("GET", "/setup")
         check("home shows connected account", "connecté" in body and OWNER in body and "manquantes" not in body)
+        _, page_headers, _ = c.req("GET", "/setup")
+        check("Cloudflare told not to rewrite the page (email addresses stay readable)",
+              "no-transform" in (page_headers.get("Cache-Control") or ""), page_headers.get("Cache-Control"))
 
         # google-auth must accept the file (same libs as analytics-mcp / search-console-mcp)
         try:

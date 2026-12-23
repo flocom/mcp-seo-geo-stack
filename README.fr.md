@@ -285,6 +285,7 @@ docker run --rm -v mcp-seo-geo-stack_seo-data:/data:ro -v "$PWD":/out alpine tar
 | `/setup` répond « Accès refusé… jeton Cloudflare Access absent » | La requête n'est pas passée par Access : vérifiez que l'application Access couvre bien le nom d'hôte. |
 | `/setup` répond « Cloudflare Access n'est pas configuré » (503), les appels MCP reçoivent `403` | Renseignez `ACCESS_TEAM_DOMAIN` et `ACCESS_AUD` dans `.env`, puis `docker compose up -d`. |
 | `403` « jeton destiné à une autre application » | `ACCESS_AUD` ne correspond pas à l'AUD de l'application Access qui protège le nom d'hôte. |
+| `/setup` affiche `[email protected]` à la place d'une adresse | L'option Cloudflare *Email Address Obfuscation* a modifié la page. Les versions actuelles l'empêchent (`Cache-Control: no-transform`) ; sur une plus ancienne, mettez à jour ou désactivez l'option dans les réglages de sécurité de la zone. |
 | `redirect_uri_mismatch` chez Google | L'URI déclaré dans Google Cloud doit être exactement celui affiché dans `/setup`. |
 | « pas de refresh token » | Retirez l'application sur myaccount.google.com/permissions, puis reconnectez-vous. |
 | Erreur 403 « API has not been used » | Activez l'API indiquée dans le projet Google Cloud du client OAuth. |

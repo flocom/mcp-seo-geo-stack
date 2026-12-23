@@ -323,6 +323,7 @@ docker run --rm -v mcp-seo-geo-stack_seo-data:/data:ro -v "$PWD":/out alpine tar
 | `/setup` says "Accès refusé … jeton Cloudflare Access absent" | The request bypassed Access. Make sure the Access application covers the hostname. |
 | `/setup` says "Cloudflare Access n'est pas configuré" (503), MCP calls get `403` | Set `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` in `.env`, then `docker compose up -d`. |
 | `403` "jeton destiné à une autre application" | `ACCESS_AUD` does not match the AUD tag of the Access application that protects the hostname. |
+| `/setup` shows `[email protected]` instead of an address | Cloudflare's *Email Address Obfuscation* rewrote the page. Current versions prevent it (`Cache-Control: no-transform`); on an older one, update, or turn the option off in the zone's security settings. |
 | `redirect_uri_mismatch` from Google | The URI in Google Cloud must exactly match the one shown in `/setup`. |
 | "No refresh token" | Remove the app at myaccount.google.com/permissions, then reconnect. |
 | `403 API has not been used` | Enable that API in the OAuth client's Google Cloud project. |
