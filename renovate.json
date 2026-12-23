@@ -12,6 +12,7 @@
   "enabledManagers": [
     "npm",
     "pip_requirements",
+    "pip-compile",
     "dockerfile",
     "docker-compose",
     "github-actions"
@@ -53,6 +54,17 @@
       ]
     },
     {
+      "description": "AdLoop peut dépenser de l'argent et ads_server dépend de ses fonctions internes : relecture humaine avant toute mise à jour. Ses dépendances, figées dans requirements.txt, suivent avec lui.",
+      "matchPackageNames": [
+        "adloop"
+      ],
+      "automerge": false,
+      "labels": [
+        "dependencies",
+        "mcp-server"
+      ]
+    },
+    {
       "description": "Images de base : grouper les mises à jour mineures et correctives",
       "matchManagers": [
         "dockerfile",
@@ -74,5 +86,18 @@
   ],
   "description": [
     "Mises à jour fusionnées automatiquement par Renovate quand tous les tests CI (lint, OAuth, e2e arm64, builds) sont verts, puis appliquées sur le serveur par le service updater. platformAutomerge est désactivé : sans protection de branche, l'auto-merge GitHub fusionnerait avant la fin des tests."
-  ]
+  ],
+  "pip_requirements": {
+    "ignorePaths": [
+      "services/google-ads/**"
+    ]
+  },
+  "pip-compile": {
+    "managerFilePatterns": [
+      "/^services/google-ads/requirements\\.txt$/"
+    ],
+    "lockFileMaintenance": {
+      "enabled": false
+    }
+  }
 }

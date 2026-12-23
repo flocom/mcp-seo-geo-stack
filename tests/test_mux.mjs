@@ -49,9 +49,9 @@ async function post(sid, body, extra = {}) {
            result: messages.find((m) => m.id === body.id) };
 }
 
-async function session() {
+async function session(capabilities = {}) {
   const init = await post(null, { jsonrpc: "2.0", id: 1, method: "initialize",
-    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
+    params: { protocolVersion: "2025-06-18", capabilities, clientInfo: { name: "test", version: "1" } } });
   if (init.status !== 200) throw new Error(`initialize -> ${init.status}`);
   await post(init.sid, { jsonrpc: "2.0", method: "notifications/initialized" });
   return init;
@@ -106,7 +106,7 @@ try {
   check("all sessions distinct", new Set(all.map((r) => r.sid)).size === SESSIONS);
 
   const listed = await post(init.sid, { jsonrpc: "2.0", id: 4, method: "tools/list" });
-  check("tools/list relayed", listed.result?.result?.tools?.length === 5, listed.result);
+  check("tools/list relayed", listed.result?.result?.tools?.length === 6, listed.result);
 
   const prog = await call(init.sid, "progress", 5, { progressToken: "tok-1" });
   const notes = prog.messages.filter((m) => m.method === "notifications/progress");
@@ -179,10 +179,21 @@ try {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "slow", arguments: {} } }) }).then((r) => r.text());
   check("long POST gets keepalives, then its answer", long.includes(": keepalive\n\n") && long.includes("slow done"), long);
 
+  // The MCP server only sees the mux: it is told which clients show MCP Apps cards.
+  const UI = { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } };
+  const CARDS = "mcp-seo-geo-stack/cards";
+  const meta = async (sid, sent) => JSON.parse(textOf(await call(sid, "meta", 70, sent)))[CARDS];
+  const withCards = await session(UI);
+  check("client with cards: flag on its calls", (await meta(withCards.sid)) === true, withCards.sid);
+  check("client without cards: no flag, even if it sends it", (await meta(all[0].sid)) === undefined && (await meta(all[0].sid, { [CARDS]: true })) === undefined);
+  check("cards declared on the request itself", (await meta(all[0].sid, { "io.modelcontextprotocol/clientCapabilities": UI })) === true);
+
   // Restart of the mux process (update, new configuration): old ids keep working.
   await restart();
+  check("cards flag kept after a restart", (await meta(withCards.sid)) === true);
+  await remove(withCards.sid);
   const lost = await post(init.sid, { jsonrpc: "2.0", id: 50, method: "tools/list" });
-  check("session id from before a restart still works", lost.status === 200 && lost.result?.result?.tools?.length === 5, lost);
+  check("session id from before a restart still works", lost.status === 200 && lost.result?.result?.tools?.length === 6, lost);
   check("answered under the same id", lost.sid === init.sid, lost.sid);
   const count = (await health()).sessions;
   const together = await Promise.all(Array.from({ length: 10 }, (_, i) => call(all[0].sid, "slow", 60 + i)));

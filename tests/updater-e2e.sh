@@ -69,7 +69,7 @@ v1=$(git -C "$SERVER" rev-parse HEAD)
 ok "server checkout and developer clone ready"
 
 echo "== Start the stack"
-dc up -d --build setup gsc-bing ga4 updater
+dc up -d --build setup gsc-bing ga4 google-ads updater
 until_ok 240 deployed "$v1" || fail "startup deployment did not finish"
 setup_before=$(cid setup)
 updater_before=$(cid updater)

@@ -70,7 +70,14 @@ new_data "google/accounts/$ID1.json.tmp-0a1b2c3d" google/accounts/notes.json "bi
 : > "$D/bing_keys/$ID2"
 check "files being written, foreign or empty are ignored" waiting "$(waits google-or-bing)"
 
+new_data "$PRIMARY"
+check "Google Ads not enabled: google-ads waits" waiting "$(waits google-ads)"
+new_data google_ads.json
+check "Google Ads enabled without a Google account: google-ads waits" waiting "$(waits google-ads)"
+
 # --- Exported environment
+new_data "$PRIMARY" google_ads.json
+check "Google Ads enabled" "google=DATA/$PRIMARY bing=unset data=DATA" "$(exported google-ads)"
 new_data "$PRIMARY" bing_api_key
 check "primary only" "google=DATA/$PRIMARY bing=key-bing_api_key data=DATA" "$(exported google)"
 new_data "$PRIMARY"

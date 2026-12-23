@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Passerelle d'authentification devant les serveurs MCP (gsc-bing, ga4).
+"""Passerelle d'authentification devant les serveurs MCP (gsc-bing, ga4, google-ads).
 
-Le tunnel Cloudflare envoie /gsc-bing/ et /ga4/ ici, jamais directement aux serveurs MCP,
-qui ne sont joignables que sur le réseau Docker interne « backend ».
+Le tunnel Cloudflare envoie /gsc-bing/, /ga4/ et /google-ads/ ici, jamais directement aux serveurs MCP,
+joignables seulement sur les réseaux Docker internes « backend » et « ads ».
 
 Chaque requête doit porter un jeton Cloudflare Access valide (Cf-Access-Jwt-Assertion :
 signature RS256, émetteur, audience, expiration ; voir services/common/access_jwt.py). Si un
@@ -59,7 +59,7 @@ def parse_routes(spec: str) -> list[tuple[str, str, int]]:
     return routes
 
 
-ROUTES = parse_routes(os.environ.get("GATE_ROUTES", "/gsc-bing/=gsc-bing:8000,/ga4/=ga4:8000"))
+ROUTES = parse_routes(os.environ.get("GATE_ROUTES", "/gsc-bing/=gsc-bing:8000,/ga4/=ga4:8000,/google-ads/=google-ads:8000"))
 MAX_SESSIONS = max(1, int(os.environ.get("GATE_MAX_SESSIONS") or "100"))
 UPSTREAM_WAIT = max(0.0, float(os.environ.get("GATE_UPSTREAM_WAIT") or "30"))
 

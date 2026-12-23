@@ -1,0 +1,211 @@
+"""Comptes Google Ads accessibles avec les connexions Google faites sur /setup.
+
+Une connexion Google peut ouvrir plusieurs comptes Google Ads : directement, ou à travers un compte
+administrateur (MCC), dont l'identifiant doit alors accompagner chaque requête (login_customer_id).
+Directory lit une fois cette arborescence et répond, pour un compte Google Ads, avec quelle
+connexion et quel compte administrateur l'appeler.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, Callable
+
+HIERARCHY = (
+    "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, "
+    "customer_client.time_zone, customer_client.manager, customer_client.test_account, customer_client.level "
+    "FROM customer_client WHERE customer_client.status = 'ENABLED'"
+)
+TIMEOUT = 20  # secondes, par requête de lecture des comptes
+SETUP_HINT = "Open the /setup page of this server, Google Ads section, and reconnect the account with every box ticked."
+
+
+class AccountError(Exception):
+    """Compte introuvable ou inutilisable : le message est destiné au client MCP."""
+
+
+@dataclass(frozen=True)
+class Login:
+    """Une connexion Google : libellé (adresse) et fichier « authorized_user »."""
+
+    label: str
+    path: str
+
+
+@dataclass(frozen=True)
+class AdsAccount:
+    customer_id: str
+    login: Login
+    login_customer_id: str  # compte par lequel passer : lui-même en accès direct, sinon l'administrateur
+    name: str = ""
+    currency: str = ""
+    time_zone: str = ""
+    manager: bool = False
+    test: bool = False
+    level: int = 0
+
+    def public(self) -> dict[str, Any]:
+        shown = {"customer_id": self.customer_id, "name": self.name, "currency": self.currency,
+                 "time_zone": self.time_zone, "manager": self.manager, "google_account": self.login.label}
+        if self.login_customer_id != self.customer_id:
+            shown["through_manager"] = self.login_customer_id
+        if self.test:
+            shown["test_account"] = True
+        return shown
+
+
+def normalize(customer_id: object) -> str:
+    """« 123-456-7890 », 1234567890 ou « customers/1234567890 » -> « 1234567890 » ; lève AccountError."""
+    text = str(customer_id).strip().removeprefix("customers/").replace("-", "").replace(" ", "")
+    if not re.fullmatch(r"[0-9]{10}", text):
+        raise AccountError("customer_id must be a 10-digit Google Ads account number, e.g. 123-456-7890.")
+    return text
+
+
+def read_logins(data_dir: str) -> list[Login]:
+    """Connexions présentes, dans l'ordre du manifeste écrit par /setup ; à défaut, la principale."""
+    root = os.path.realpath(data_dir)
+    try:
+        with open(os.path.join(root, "accounts.json"), encoding="utf-8") as fh:
+            entries = json.load(fh).get("google") or []
+    except (FileNotFoundError, ValueError, AttributeError):
+        entries = []
+    entries = entries or [{"label": "primary Google account", "file": "google/authorized_user.json"}]
+    logins = []
+    for entry in entries:
+        path = os.path.realpath(os.path.join(root, str(entry.get("file") or "")))
+        if path.startswith(root + os.sep) and os.path.isfile(path) and os.path.getsize(path):
+            logins.append(Login(str(entry.get("label") or "Google account"), path))
+    return logins
+
+
+class Directory:
+    """explore(login) rend (comptes, erreurs) d'une connexion ; appelé au plus une fois par min_interval."""
+
+    def __init__(self, logins: Callable[[], list[Login]],
+                 explore: Callable[[Login], tuple[list[AdsAccount], list[str]]],
+                 *, max_age: float = 900, min_interval: float = 60) -> None:
+        self._logins, self._explore = logins, explore
+        self._max_age, self._min_interval = max_age, min_interval
+        self._lock = threading.Lock()
+        self._accounts: dict[str, AdsAccount] = {}
+        self._errors: list[dict[str, str]] = []
+        self._read_at = 0.0
+
+    def _refresh(self, older_than: float) -> None:
+        """Relit tout si la dernière lecture a plus de older_than secondes. Pendant ce temps, les autres appels
+        utilisent la liste précédente ; ils n'attendent que s'il n'y en a pas."""
+        if not self._lock.acquire(blocking=not self._accounts):
+            return
+        try:
+            if self._read_at and time.monotonic() - self._read_at < older_than:
+                return
+            logins = self._logins()
+            with ThreadPoolExecutor(max_workers=max(1, min(8, len(logins)))) as pool:
+                answers = list(pool.map(self._try, logins))
+            accounts: dict[str, AdsAccount] = {}
+            errors = []
+            for login, (found, problems) in zip(logins, answers):
+                errors += [{"google_account": login.label, "error": problem} for problem in problems]
+                for account in found:
+                    known = accounts.get(account.customer_id)
+                    # L'accès le plus direct ; à égalité, la première connexion.
+                    if known is None or account.level < known.level:
+                        accounts[account.customer_id] = account
+            if errors:  # une lecture ratée ne fait pas oublier les comptes déjà connus de cette connexion
+                failed, present = {e["google_account"] for e in errors}, {login.label for login in logins}
+                for account in self._accounts.values():
+                    if account.login.label in failed & present:
+                        accounts.setdefault(account.customer_id, account)
+            self._accounts, self._errors, self._read_at = accounts, errors, time.monotonic()
+        finally:
+            self._lock.release()
+
+    def _try(self, login: Login) -> tuple[list[AdsAccount], list[str]]:
+        try:
+            return self._explore(login)
+        except Exception as exc:  # noqa: BLE001 - une connexion en panne ne bloque pas les autres
+            return [], [explain(exc)]
+
+    def listing(self) -> tuple[list[AdsAccount], list[dict[str, str]]]:
+        self._refresh(self._max_age)
+        return sorted(self._accounts.values(), key=lambda a: (a.name.lower(), a.customer_id)), list(self._errors)
+
+    def find(self, customer_id: object) -> AdsAccount:
+        wanted = normalize(customer_id)
+        self._refresh(self._max_age)
+        if wanted not in self._accounts:
+            self._refresh(self._min_interval)  # compte ajouté depuis
+        account = self._accounts.get(wanted)
+        if account:
+            return account
+        problems = "".join(f" {e['google_account']}: {e['error']}" for e in self._errors)
+        raise AccountError(f"No linked Google account can reach the Google Ads account {wanted}. "
+                           f"Call list_accounts to see the ones that are available.{problems}")
+
+    def only(self) -> AdsAccount:
+        """Le compte à utiliser quand l'appel n'en nomme aucun : seulement s'il n'y a pas de doute."""
+        accounts, errors = self.listing()
+        if errors and not accounts:
+            self._refresh(self._min_interval)  # panne passée ?
+            accounts, errors = self.listing()
+        usable = [a for a in accounts if not a.manager]
+        if len(usable) == 1:
+            return usable[0]
+        if not usable:
+            problems = "".join(f" {e['google_account']}: {e['error']}" for e in errors)
+            raise AccountError(f"No Google Ads account is available.{problems or ' ' + SETUP_HINT}")
+        raise AccountError(f"customer_id is required: {len(usable)} Google Ads accounts are linked. "
+                           "Call list_accounts, then pass the customer_id of the right one.")
+
+
+def explain(exc: Exception) -> str:
+    """Message court pour les refus courants de Google, sinon celui de Google."""
+    from adloop.ads.write import _extract_error_message
+
+    text = _extract_error_message(exc)
+    lower = text.lower()
+    if "insufficient authentication scopes" in lower or "access_token_scope_insufficient" in lower:
+        return f"the Google Ads permission was not granted. {SETUP_HINT}"
+    if "invalid_grant" in lower:
+        return f"the Google sign-in has expired or was revoked. {SETUP_HINT}"
+    if "invalid_client" in lower or "deleted_client" in lower:
+        return "the OAuth client saved on /setup no longer exists at Google, or its secret changed. Save it again on the /setup page."
+    if "not_approved" in lower or "only approved for use with test accounts" in lower:
+        return ("the Google Cloud project only has Test access to the Google Ads API. Apply for Explorer or Basic access: "
+                "https://console.cloud.google.com/google/ads-apis/overview")
+    if "service_disabled" in lower or "has not been used in project" in lower:
+        return ("the Google Ads API is not enabled in the Google Cloud project: "
+                "https://console.cloud.google.com/apis/library/googleads.googleapis.com")
+    if "not_ads_user" in lower:
+        return "this Google account has no Google Ads account."
+    return text[:500]
+
+
+def explore(login: Login, client_for: Callable[[Login, str], Any]) -> tuple[list[AdsAccount], list[str]]:
+    """Tous les comptes actifs d'une connexion : ceux ouverts directement, et ce qu'administrent les MCC."""
+    names = client_for(login, "").get_service("CustomerService").list_accessible_customers(timeout=TIMEOUT).resource_names
+    roots = [name.split("/", 1)[1] for name in names]
+
+    def below(root: str) -> tuple[list[AdsAccount], str]:
+        try:
+            rows = client_for(login, root).get_service("GoogleAdsService").search(customer_id=root, query=HIERARCHY, timeout=TIMEOUT)
+            clients = [row.customer_client for row in rows]
+        except Exception as exc:  # noqa: BLE001
+            reason = explain(exc)
+            # Compte fermé, ou jamais terminé : rien à signaler à chaque liste.
+            return [], "" if "CUSTOMER_NOT_ENABLED" in reason else f"account {root}: {reason}"
+        return [AdsAccount(str(c.id), login, root, c.descriptive_name, c.currency_code, c.time_zone,
+                           bool(c.manager), bool(c.test_account), int(c.level)) for c in clients], ""
+
+    if not roots:
+        return [], ["this Google account has no Google Ads account."]
+    with ThreadPoolExecutor(max_workers=min(8, len(roots))) as pool:
+        answers = list(pool.map(below, roots))
+    return [a for found, _ in answers for a in found], [problem for _, problem in answers if problem]

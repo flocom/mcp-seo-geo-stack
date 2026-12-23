@@ -1,5 +1,5 @@
 # mcp-seo-geo-stack : connecteur Claude privé (Search Console + Bing Webmaster + GA4)
-# publié via un tunnel Cloudflare. Aucun port n'est ouvert sur le serveur.
+# publié via un tunnel Cloudflare, et Google Ads en option. Aucun port n'est ouvert sur le serveur.
 #
 #   docker compose up -d            # construit les images arm64 localement si besoin
 #   docker compose pull && docker compose up -d   # avec IMAGE_PREFIX=ghcr.io/flocom/mcp-seo-geo-stack
@@ -37,7 +37,7 @@ services:
     volumes:
       - seo-data:/data
 
-  # Seule porte d'entrée vers les serveurs MCP : le tunnel envoie /gsc-bing/ et /ga4/ ici.
+  # Seule porte d'entrée vers les serveurs MCP : le tunnel envoie /gsc-bing/, /ga4/ et /google-ads/ ici.
   gate:
     <<: *service
     build:
@@ -53,7 +53,7 @@ services:
       GATE_UPSTREAM_WAIT: ${GATE_UPSTREAM_WAIT:-30}
     volumes:
       - seo-data:/data:ro
-    networks: [mcp, backend]
+    networks: [mcp, backend, ads]
 
   gsc-bing:
     <<: *service
@@ -99,6 +99,32 @@ services:
     # Pas sur le réseau du tunnel : joignable uniquement par gate.
     networks: [backend]
 
+  # Facultatif : attend sans rien faire tant que Google Ads n'est pas activé sur /setup.
+  google-ads:
+    <<: *service
+    build:
+      context: .
+      dockerfile: services/google-ads/Dockerfile
+      platforms: [linux/arm64]
+    image: ${IMAGE_PREFIX:-mcp-seo-geo-stack}/google-ads:${IMAGE_TAG:-latest}
+    mem_limit: ${MCP_MEM_LIMIT:-1536m}
+    pids_limit: 512
+    environment:
+      <<: *mux
+      # Les changements en attente de validation sont en mémoire : un seul processus.
+      MUX_BACKENDS: 1
+      # Réglages : voir .env.example.
+      ADLOOP_TOOLSETS: ${ADS_TOOLSETS:-ads,tracking}
+      ADS_CHAT_APPROVAL: ${ADS_CHAT_APPROVAL:-0}
+      ADS_ACCOUNT_ADMIN: ${ADS_ACCOUNT_ADMIN:-0}
+    volumes:
+      - seo-data:/data:ro
+      - ads-log:/var/log/google-ads
+    depends_on: [setup]
+    # Réseau à part : ce service lit des pages web données par le client MCP, et les autres serveurs MCP n'ont
+    # pas d'authentification à eux.
+    networks: [ads]
+
   cloudflared:
     <<: *service
     image: cloudflare/cloudflared:2026.11.0
@@ -136,9 +162,14 @@ networks:
   # gate et serveurs MCP (accès sortant vers les API Google et Bing).
   backend:
     driver: bridge
+  # gate et google-ads.
+  ads:
+    driver: bridge
   updater:
     driver: bridge
 
 volumes:
+  # Journal des changements Google Ads (essais et applications).
+  ads-log:
   # Client OAuth Google, refresh tokens, clés Bing. Jamais dans git ni dans les images.
   seo-data:

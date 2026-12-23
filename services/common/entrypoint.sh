@@ -1,5 +1,5 @@
 #!/bin/sh
-# Lanceur commun aux services MCP (gsc-bing, ga4).
+# Lanceur commun aux services MCP (gsc-bing, ga4, google-ads).
 #
 # 1. Attend que la page /setup ait écrit les identifiants dans le volume /data.
 # 2. Exporte GOOGLE_APPLICATION_CREDENTIALS (fichier "authorized_user") et
@@ -18,6 +18,7 @@ BING_FILE="$DATA_DIR/bing_api_key"
 VERSION_FILE="$DATA_DIR/.version"
 # google : le service a besoin du jeton Google (ga4)
 # google-or-bing : l'un ou l'autre suffit (gsc-bing)
+# google-ads : le jeton Google, et Google Ads activé sur /setup (google-ads)
 REQUIRES="${REQUIRES:-google}"
 
 log() { echo "[entrypoint] $*" >&2; }
@@ -48,6 +49,7 @@ bing_credential() { credential "$BING_FILE" "$DATA_DIR/bing_keys" ""; }
 ready() {
   case "$REQUIRES" in
     google) google_credential > /dev/null ;;
+    google-ads) [ -s "$DATA_DIR/google_ads.json" ] && google_credential > /dev/null ;;
     google-or-bing) google_credential > /dev/null || bing_credential > /dev/null ;;
     *) log "REQUIRES invalide : $REQUIRES"; exit 2 ;;
   esac
@@ -59,6 +61,7 @@ stop_requested=0
 trap 'stop_requested=1' TERM INT
 
 if ! ready; then
+  [ "$REQUIRES" != google-ads ] || log "Google Ads est facultatif : il s'active sur /setup."
   log "Configuration absente : ouvrez https://<votre-domaine>/setup pour connecter Google et saisir la clé Bing."
   while ! ready; do
     sleep 5 &
