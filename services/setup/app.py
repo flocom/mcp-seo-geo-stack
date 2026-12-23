@@ -695,14 +695,13 @@ class Handler(BaseHTTPRequestHandler):
 {body}</section>""")
 
         # 5. Connecteurs
-        ads_url = ads_note = ""
-        if budget is not None:
-            ads_url = f"\n<li>Google Ads : <code>{esc(base)}/google-ads/mcp</code></li>"
-            ads_note = "\n<p>Google Ads : le tunnel Cloudflare doit avoir une route <code>^/google-ads/</code> vers <code>http://gate:8080</code>, comme les deux autres.</p>"
+        ads_state = "" if budget is not None else " · <span class='warn'>activez d'abord Google Ads (étape 4)</span>"
         parts.append(f"""<section class="card"><h2>5. Connecteurs Claude</h2>
 <p>Réglages Claude → <i>Connecteurs</i> → <i>Ajouter un connecteur personnalisé</i> :</p>
 <ul><li>Search Console + Bing : <code>{esc(base)}/gsc-bing/mcp</code></li>
-<li>Google Analytics 4 : <code>{esc(base)}/ga4/mcp</code></li>{ads_url}</ul>{ads_note}
+<li>Google Analytics 4 : <code>{esc(base)}/ga4/mcp</code></li>
+<li>Google Ads : <code>{esc(base)}/google-ads/mcp</code>{ads_state}</li></ul>
+<p>Google Ads : le tunnel Cloudflare doit aussi avoir une route <code>^/google-ads/</code> vers <code>http://gate:8080</code>, comme les deux autres.</p>
 <p class="sub">Ou une seule URL via un portail MCP Cloudflare (voir le README). Les services redémarrent automatiquement après chaque modification ici.</p></section>""")
 
         self._send(200, page("mcp-seo-geo-stack – configuration", "".join(parts)), {"Set-Cookie": self._set_cookie("setup_csrf", csrf, "Strict")})

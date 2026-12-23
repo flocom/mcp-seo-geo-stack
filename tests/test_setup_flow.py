@@ -630,6 +630,7 @@ def test_google_ads(env, port):
     files = ("setup.json", "google_ads.json", ".version")
     ads_file = os.path.join(data, "google_ads.json")
     connector, full_scope = "/google-ads/mcp", f"openid email {GSC} {GA} {ADS}"
+    to_enable = "/google-ads/mcp</code> · <span class='warn'>activez d'abord Google Ads"  # connector listed, but not usable yet
     client = "client@example.net"
 
     def read(name):
@@ -657,7 +658,7 @@ def test_google_ads(env, port):
         q2, _ = c.add(client)
         body = home()
         check("ads: scope not requested by default", {*q["scope"].split()} == {*q2["scope"].split()} == {"openid", "email", GSC, GA}, (q["scope"], q2["scope"]))
-        check("ads: disabled by default, no file, no key, no connector URL", not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and connector not in body)
+        check("ads: disabled by default, no file, no key, connector listed as to be enabled", not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and to_enable in body)
         check("ads: card offers to enable, default maximum 50", "Activer Google Ads" in body and 'value="50"' in card() and "google-ads-disable" not in body and "5. Connecteurs Claude" in body)
 
         # --- Refused requests
@@ -679,7 +680,7 @@ def test_google_ads(env, port):
         check("ads: file holds only the maximum, mode 0600", json.loads(read("google_ads.json")) == {"max_daily_budget": 50} and mode(ads_file) == 0o600, read("google_ads.json"))
         check("ads: setup.json updated, restart signalled", json.loads(read("setup.json"))["google_ads"] == {"max_daily_budget": 50} and read(".version") != before[2])
         body, text = home(), card()
-        check("ads: connector URL and tunnel route shown", f"http://127.0.0.1:{port}{connector}" in body and "^/google-ads/" in body and "http://gate:8080" in body)
+        check("ads: connector URL and tunnel route shown", to_enable not in body and f"http://127.0.0.1:{port}{connector}" in body and "^/google-ads/" in body and "http://gate:8080" in body)
         check("ads: missing permission flagged for the primary, neutral for the additional account",
               text.count("autorisation Google Ads manquante") == 1 and text.count("sans autorisation Google Ads") == 1 and text.count("class='warn'") == 1, text)
         check("ads: other scope warnings unchanged", "manquantes" not in body)
@@ -727,7 +728,7 @@ def test_google_ads(env, port):
         check("ads: disabling removes the file and the key, restart signalled", not c.flash(h)[1] and not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and read(".version") != before, c.flash(h))
         Mock.scope = f"openid email {GSC} {GA}"
         q, _ = c.login()
-        check("ads: scope and connector URL gone once disabled", ADS not in q["scope"].split() and connector not in home() and "Activer Google Ads" in home(), q["scope"])
+        check("ads: scope gone and connector to be enabled again once disabled", ADS not in q["scope"].split() and to_enable in home() and "Activer Google Ads" in home(), q["scope"])
 
         # --- Owner reset (google_account removed from setup.json): the next owner opts in again
         c.post("/setup/google-ads", max_daily_budget="80")
@@ -738,7 +739,7 @@ def test_google_ads(env, port):
         c, Mock.email = Client(port, email="new@example.com"), "new@example.com"
         q, (_, h, _) = c.login()
         check("ads: owner reset removes the file and the key, scope not requested from the new owner", not c.flash(h)[1] and json.loads(read("setup.json"))["google_account"] == "new@example.com"
-              and not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and ADS not in q["scope"].split() and connector not in home(), q["scope"])
+              and not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and ADS not in q["scope"].split() and to_enable in home(), q["scope"])
     finally:
         Mock.email, Mock.scope = OWNER, f"openid email {GSC} {GA}"
         proc.kill()
