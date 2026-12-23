@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: shellcheck
-        run: shellcheck services/common/entrypoint.sh services/updater/updater.sh tests/e2e.sh tests/updater-e2e.sh
+        run: shellcheck services/common/entrypoint.sh services/updater/updater.sh tests/e2e.sh tests/updater-e2e.sh tests/test_entrypoint.sh
       - name: hadolint
         run: |
           for f in services/*/Dockerfile; do
@@ -32,7 +32,7 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile services/common/access_jwt.py services/setup/app.py services/gate/gate.py tests/access_token.py tests/test_setup_flow.py tests/test_gate.py tests/test_gate_sessions.py
       - name: Node syntax
-        run: for f in tests/mcp-smoke.mjs tests/mcp-load.mjs tests/test_mux.mjs tests/fake-mcp-server.mjs services/mux/mux.mjs; do node --check "$f"; done
+        run: for f in tests/*.mjs services/mux/*.mjs; do echo "$f"; node --check "$f" || exit 1; done
       - name: Renovate config
         run: npx --yes --package renovate -- renovate-config-validator --strict renovate.json
 
@@ -51,12 +51,17 @@ jobs:
         run: python tests/test_gate.py
       - name: Gate session cap
         run: python tests/test_gate_sessions.py
+      - name: MCP launcher (waits for credentials, primary or additional accounts)
+        run: bash tests/test_entrypoint.sh
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
       - name: MCP multiplexer (50 sessions on 2 shared processes, progress, cancel, crash)
         working-directory: services/mux
         run: npm ci --ignore-scripts --no-audit --no-fund && node ../../tests/test_mux.mjs
+      - name: MCP multiplexer with several accounts (routing, merged lists, process cap)
+        working-directory: services/mux
+        run: node ../../tests/test_mux_accounts.mjs
 
   e2e:
     runs-on: ubuntu-24.04-arm

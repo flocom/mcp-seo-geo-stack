@@ -111,12 +111,13 @@ def wait_port(port):
 
 
 def main() -> int:
-    up_port, gate_port, dead_port = free_port(), free_port(), free_port()
+    up_port, gate_port, dead_port, late_port = free_port(), free_port(), free_port(), free_port()
     upstream = ThreadingHTTPServer(("127.0.0.1", up_port), Upstream)
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
     data = tempfile.mkdtemp(prefix="gate-data-")
     env = dict(os.environ, PORT=str(gate_port), DATA_DIR=data,
-               GATE_ROUTES=f"/mcp/=127.0.0.1:{up_port},/dead/=127.0.0.1:{dead_port}",
+               GATE_ROUTES=f"/mcp/=127.0.0.1:{up_port},/dead/=127.0.0.1:{dead_port},/late/=127.0.0.1:{late_port}",
+               GATE_UPSTREAM_WAIT="3",
                ACCESS_TEAM_DOMAIN="e2e.cloudflareaccess.com", ACCESS_AUD=DEFAULT_AUD,
                ACCESS_CERTS_URL=f"http://127.0.0.1:{up_port}/certs")
     proc = subprocess.Popen([sys.executable, GATE], env=env, stderr=subprocess.PIPE, text=True)
@@ -184,6 +185,15 @@ def main() -> int:
         resp, body = req("DELETE", "/mcp/mcp", good)
         check("DELETE (end of MCP session) relayed, 204", resp.status == 204 and body == b"")
 
+        # MCP server restarting (update, change in /setup): the request waits for it instead of failing.
+        late = []
+        threading.Timer(1.0, lambda: late.append(ThreadingHTTPServer(("127.0.0.1", late_port), Upstream))
+                        or late[0].serve_forever()).start()
+        before = len(Upstream.hits)
+        resp, _ = req("POST", "/late/mcp", good, b'{"once":1}')
+        check("request sent while the MCP server restarts is served, exactly once",
+              resp.status == 200 and len(Upstream.hits) == before + 1, (resp.status, len(Upstream.hits) - before))
+        late[0].shutdown()
         resp, _ = req("POST", "/dead/mcp", good, b"{}")
         check("MCP server down -> 502", resp.status == 502)
         conn = http.client.HTTPConnection("127.0.0.1", gate_port, timeout=15)
