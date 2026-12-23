@@ -7,7 +7,8 @@
 # What it proves:
 #   - images are arm64, run as uid 10001, read-only rootfs, all capabilities dropped,
 #     no published port in the production compose file;
-#   - gsc-bing / ga4 wait for /setup, then start once credentials exist;
+#   - gsc-bing / ga4 wait for /setup, then start once credentials exist; google-ads (optional) starts
+#     once enabled on /setup and stops when disabled;
 #   - /setup and the gate only accept a valid Cloudflare Access JWT (signature checked against a
 #     fake Access team): forged header, foreign key, expired token and other users are refused;
 #   - gsc-bing / ga4 are only reachable through the gate (not on the tunnel network);
@@ -89,7 +90,7 @@ fi
 
 echo "== Build"
 if [[ -z "${SKIP_BUILD:-}" ]]; then "${DC[@]}" build; fi
-for svc in setup gate gsc-bing ga4; do
+for svc in setup gate gsc-bing ga4 google-ads; do
   arch=$(docker image inspect -f '{{.Architecture}}' "mcp-seo-geo-stack/$svc:latest")
   [[ "$arch" == "arm64" ]] || fail "$svc image is $arch, expected arm64"
 done
@@ -104,12 +105,13 @@ sleep 8
 for svc in gsc-bing ga4; do
   "${DC[@]}" logs "$svc" | grep -q "Configuration absente" || fail "$svc is not waiting for configuration"
 done
-ok "gsc-bing and ga4 wait for /setup"
+grep -q "Google Ads est facultatif" <<< "$("${DC[@]}" logs google-ads)" || fail "google-ads is not waiting for its activation"
+ok "gsc-bing, ga4 and google-ads wait for /setup"
 curl -fsS -o /dev/null http://127.0.0.1:18001/gsc-bing/healthz 2>/dev/null && fail "gsc-bing should not serve yet"
 ok "MCP endpoints closed before configuration"
 
 echo "== Hardening"
-for svc in setup gate gsc-bing ga4; do
+for svc in setup gate gsc-bing ga4 google-ads; do
   c=$(cid "$svc")
   [[ "$(docker inspect -f '{{.Config.User}}' "$c")" == "10001:10001" ]] || fail "$svc does not run as 10001"
   [[ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$c")" == "true" ]] || fail "$svc rootfs is writable"
@@ -119,6 +121,8 @@ done
 ok "non-root uid 10001, read-only rootfs, cap_drop ALL, no-new-privileges"
 "${DC[@]}" exec -T gsc-bing sh -c 'touch /data/x 2>/dev/null' && fail "gsc-bing can write the volume"
 "${DC[@]}" exec -T ga4 sh -c 'touch /data/x 2>/dev/null' && fail "ga4 can write the volume"
+"${DC[@]}" exec -T google-ads sh -c 'touch /data/x 2>/dev/null' && fail "google-ads can write the volume"
+"${DC[@]}" exec -T google-ads sh -c 'touch /var/log/google-ads/x && rm /var/log/google-ads/x' || fail "google-ads cannot write its change log"
 ok "MCP services mount /data read-only"
 
 echo "== /setup over HTTP"
@@ -307,14 +311,43 @@ TOOL_CALL='{"name":"sites_list","arguments":{"engine":"google","account":"client
   node tests/mcp-smoke.mjs "$GATE/gsc-bing/mcp" 20 || fail "sites_list with an explicit account"
 ok "a call with an explicit account goes through"
 
+echo "== Google Ads (optional)"
+curl -fsS -o /dev/null http://127.0.0.1:18004/google-ads/healthz 2>/dev/null && fail "google-ads serves although it is not enabled"
+loc=$(post /setup/google-ads --data-urlencode "max_daily_budget=12,50")
+[[ "$loc" == *"msg="* ]] || fail "enabling Google Ads: $(urldecode "$loc")"
+wait_http http://127.0.0.1:18004/google-ads/healthz 120 || fail "google-ads did not start after its activation"
+wait_http http://127.0.0.1:18001/gsc-bing/healthz 90 || fail "gsc-bing did not come back"
+ok "google-ads starts once enabled on /setup"
+loc=$(curl -sS -o /dev/null -w '%{redirect_url}' -b "$JAR" -c "$JAR" "${ACCESS[@]}" http://127.0.0.1:18080/setup/login)
+[[ "$loc" == *"auth%2Fadwords"* ]] || fail "login does not ask for the Google Ads permission: $loc"
+ok "Google login asks for the Google Ads permission"
+# Both fake sign-ins are rejected by Google itself: the real client library reached it with the stored credentials.
+TOOL_CALL='{"name":"list_accounts","arguments":{}}' TOOL_EXPECT=$(both owner@example.com client@example.com '"max_daily_budget":12.5') \
+  node tests/mcp-smoke.mjs "$GATE/google-ads/mcp" 100 draft_google_ads_api_call || fail "google-ads MCP"
+TOOL_CALL='{"name":"list_accounts","arguments":{}}' TOOL_EXPECT='OAuth client saved on /setup no longer exists|sign-in has expired' \
+  node tests/mcp-smoke.mjs "$GATE/google-ads/mcp" 100 || fail "google-ads did not reach Google with the stored credentials"
+ok "google-ads (through the gate): tools, both Google accounts, budget maximum of /setup"
+[[ "$(gate_code /google-ads/mcp)" == "403" ]] || fail "gate let /google-ads/mcp through without a token"
+for svc in gsc-bing ga4 setup; do
+  "${DC[@]}" exec -T google-ads python -c "import socket; socket.getaddrinfo('$svc', 8000)" 2> /dev/null && fail "google-ads can reach $svc"
+done
+ok "google-ads: closed without a token, isolated from the other services"
+loc=$(post /setup/google-ads-disable)
+[[ "$loc" == *"msg="* ]] || fail "disabling Google Ads: $(urldecode "$loc")"
+for _ in $(seq 1 60); do curl -fsS -o /dev/null http://127.0.0.1:18004/google-ads/healthz 2>/dev/null || break; sleep 1; done
+sleep 8
+curl -fsS -o /dev/null http://127.0.0.1:18004/google-ads/healthz 2>/dev/null && fail "google-ads still serves after being disabled"
+wait_http http://127.0.0.1:18001/gsc-bing/healthz 90 || fail "gsc-bing did not come back"
+ok "google-ads stops when it is disabled"
+
 echo "== No secrets in images or logs"
-for svc in setup gate gsc-bing ga4; do
+for svc in setup gate gsc-bing ga4 google-ads; do
   docker image inspect -f '{{json .Config.Env}}' "mcp-seo-geo-stack/$svc:latest" | grep -Eqi 'token|secret|apikey|api_key' \
     && fail "$svc image env contains a secret-looking variable"
   docker run --rm --entrypoint sh "mcp-seo-geo-stack/$svc:latest" -c 'test -z "$(ls -A /data)"' || fail "$svc image ships data"
 done
 ok "images contain no credentials"
-logs=$("${DC[@]}" logs --no-color setup gate gsc-bing ga4)
+logs=$("${DC[@]}" logs --no-color setup gate gsc-bing ga4 google-ads)
 grep -qF "$JWT" <<< "$logs" && fail "Access JWT found in logs"
 grep -qF -e "$FAKE_REFRESH" -e "$FAKE_REFRESH_2" <<< "$logs" && fail "refresh token found in logs"
 grep -qF -e E2EFAKEKEY0123456789 -e E2ESECONDKEY9876543210 <<< "$logs" && fail "Bing key found in logs"

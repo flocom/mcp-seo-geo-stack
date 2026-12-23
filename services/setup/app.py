@@ -11,6 +11,9 @@
 - Le propriétaire (compte Google = identité Cloudflare Access) peut ensuite lier
   d'autres comptes Google (google/accounts/<id>.json) et d'autres clés Bing
   (bing_keys/<id>). /data/accounts.json les liste, sans aucun secret.
+- Option Google Ads, désactivée par défaut : une fois activée, la connexion Google
+  demande aussi l'autorisation adwords, et /data/google_ads.json (non secret) donne
+  le budget quotidien maximal par campagne. Ce fichier n'existe que si elle est activée.
 
 Bibliothèque standard uniquement : aucune dépendance à maintenir.
 """
@@ -46,6 +49,7 @@ BING_FILE = os.path.join(DATA_DIR, "bing_api_key")
 GOOGLE_EXTRA_DIR = os.path.join(DATA_DIR, "google", "accounts")
 BING_EXTRA_DIR = os.path.join(DATA_DIR, "bing_keys")
 MANIFEST_FILE = os.path.join(DATA_DIR, "accounts.json")
+ADS_FILE = os.path.join(DATA_DIR, "google_ads.json")
 VERSION_FILE = os.path.join(DATA_DIR, ".version")
 
 PORT = int(os.environ.get("PORT", "8080"))
@@ -56,6 +60,7 @@ REQUIRE_ACCESS = os.environ.get("SETUP_REQUIRE_ACCESS", "1") != "0"
 
 SCOPE_GSC = "https://www.googleapis.com/auth/webmasters.readonly"
 SCOPE_GA = "https://www.googleapis.com/auth/analytics.readonly"
+SCOPE_ADS = "https://www.googleapis.com/auth/adwords"  # demandé seulement si Google Ads est activé
 SCOPES = ["openid", "email", SCOPE_GSC, SCOPE_GA]
 
 # Points de terminaison externes. Surchargeables par variable d'environnement
@@ -74,6 +79,8 @@ CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9-]+\.apps\.googleusercontent\.com$")
 BING_KEY_RE = re.compile(r"^[A-Za-z0-9]{16,128}$")
 ID_RE = re.compile(r"[a-f0-9]{12}")  # toujours avec fullmatch : l'identifiant devient un nom de fichier
 LABEL_MAX = 40
+BUDGET_RE = re.compile(r"[0-9]{1,6}([.,][0-9]{1,2})?")
+BUDGET_MIN, BUDGET_MAX, BUDGET_DEFAULT = 1, 100_000, 50
 COOKIE_RE = re.compile(r"[A-Za-z0-9_-]{32}")  # secrets.token_urlsafe(24)
 BODY_MAX = 16_384
 CLIENT_TIMEOUT = float(os.environ.get("SETUP_CLIENT_TIMEOUT", "20"))  # s : client muet ou trop lent
@@ -120,11 +127,12 @@ def save_setup(data: dict) -> None:
 
 
 def bump_version() -> None:
-    """Réécrit accounts.json puis signale aux services MCP qu'ils doivent redémarrer.
+    """Réécrit accounts.json et google_ads.json puis signale aux services MCP qu'ils doivent redémarrer.
 
-    Le manifeste est lu au redémarrage : setup.json doit être enregistré avant l'appel.
+    Ces fichiers sont lus au redémarrage : setup.json doit être enregistré avant l'appel.
     """
     write_manifest()
+    write_ads()
     _write_secret(VERSION_FILE, f"{time.time_ns()}\n")
 
 
@@ -235,6 +243,45 @@ def write_manifest() -> None:
 def owner_linked(cfg: dict) -> bool:
     """Propriétaire connu et compte principal connecté : condition pour lier d'autres comptes."""
     return bool(cfg.get("google_account")) and _present(CRED_FILE)
+
+
+# --------------------------------------------------------------------------- #
+# Google Ads (facultatif)
+# --------------------------------------------------------------------------- #
+def parse_budget(raw: str) -> int | float | None:
+    """Montant saisi, virgule ou point décimal ; None s'il est invalide ou hors limites."""
+    raw = raw.strip()
+    if not BUDGET_RE.fullmatch(raw):
+        return None
+    value = float(raw.replace(",", "."))
+    if not BUDGET_MIN <= value <= BUDGET_MAX:
+        return None
+    return int(value) if value.is_integer() else value
+
+
+def format_budget(value: int | float) -> str:
+    return str(value) if isinstance(value, int) else f"{value:.2f}".replace(".", ",")
+
+
+def ads_budget(cfg: dict) -> int | float | None:
+    """Budget quotidien maximal ; None si Google Ads n'est pas activé (ou n'a plus de propriétaire)."""
+    ads = cfg.get("google_ads")
+    if not cfg.get("google_account") or not isinstance(ads, dict):
+        return None
+    return parse_budget(str(ads.get("max_daily_budget", "")))
+
+
+def write_ads() -> None:
+    """google_ads.json : présent seulement si Google Ads est activé, sans secret, lu par le service MCP."""
+    budget = ads_budget(load_setup())
+    if budget is None:
+        _remove(ADS_FILE)
+    else:
+        _write_secret(ADS_FILE, json.dumps({"max_daily_budget": budget}))
+
+
+def oauth_scopes(cfg: dict) -> list[str]:
+    return SCOPES if ads_budget(cfg) is None else [*SCOPES, SCOPE_ADS]
 
 
 def missing_scopes(granted: list[str]) -> list[str]:
@@ -515,6 +562,8 @@ class Handler(BaseHTTPRequestHandler):
             "/setup/bing": self.save_bing,
             "/setup/bing-add": self.add_bing,
             "/setup/google-disconnect": self.disconnect_google,
+            "/setup/google-ads": self.save_ads,
+            "/setup/google-ads-disable": self.disable_ads,
         }
         handler = routes.get(path)
         if not handler:
@@ -539,6 +588,7 @@ class Handler(BaseHTTPRequestHandler):
         connected = os.path.exists(CRED_FILE)
         bkey = bing_key()
         known = accounts(cfg)
+        budget = ads_budget(cfg)
 
         parts = [
             "<h1>mcp-seo-geo-stack – configuration</h1>",
@@ -572,7 +622,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             title = "<span class='warn'>non connecté</span>"
             action = "<a class='btn' href='/setup/login'>Se connecter avec Google</a>" if client_id else "<p class='warn'>Renseignez d'abord le client OAuth (étape 1).</p>"
-            body = f"""<p>Un seul consentement pour Search Console (<code>webmasters.readonly</code>) et Analytics (<code>analytics.readonly</code>).</p>{action}"""
+            body = f"""<p>Un seul consentement pour Search Console (<code>webmasters.readonly</code>) et Analytics (<code>analytics.readonly</code>){'' if budget is None else ', plus Google Ads (<code>adwords</code>)'}.</p>{action}"""
         can_add = bool(client_id) and owner_linked(cfg)
         for acc in known["google"][1:]:
             meta = acc["meta"]
@@ -615,11 +665,44 @@ class Handler(BaseHTTPRequestHandler):
         parts.append(f"""<section class="card"><h2>3. Clé API Bing Webmaster – {bstatus}</h2>
 {body}</section>""")
 
-        # 4. Connecteurs
-        parts.append(f"""<section class="card"><h2>4. Connecteurs Claude</h2>
+        # 4. Google Ads
+        if owner_linked(cfg) or budget is not None:
+            field = f"""<label for="ab">Budget quotidien maximal par campagne</label><input id="ab" type="text" inputmode="decimal" name="max_daily_budget" value="{esc(format_budget(BUDGET_DEFAULT if budget is None else budget))}" autocomplete="off" required>
+<p class="sub">Dans la devise du compte Google Ads, de {BUDGET_MIN} à {BUDGET_MAX}.</p>"""
+            body = """<p>Permet à Claude de lire <b>et de modifier</b> vos campagnes Google Ads. Chaque changement est d'abord présenté en aperçu, les nouvelles campagnes sont créées en pause et tout budget quotidien supérieur au maximum est refusé (budget total : maximum multiplié par la durée de la campagne).</p>"""
+            body += """<details><summary>À faire une fois chez Google, dans le projet du client OAuth (étape 1)</summary>
+<ol><li>Activez l'<a href="https://console.cloud.google.com/apis/library/googleads.googleapis.com" target="_blank" rel="noopener">API Google Ads</a>.</li>
+<li>Demandez l'accès <b>Explorer</b> ou <b>Basic</b> sur la <a href="https://console.cloud.google.com/google/ads-apis/overview" target="_blank" rel="noopener">page Google Ads API du projet</a> : l'accès Test ne lit que des comptes de test.</li></ol></details>"""
+            if budget is None:
+                title = "désactivé"
+                body += f"""<form method="post" action="/setup/google-ads">{hidden}{field}<button type="submit">Activer Google Ads</button></form>"""
+            else:
+                title = "<span class='ok'>activé</span>"
+                body += f"""<p>Maximum actuel : <b>{esc(format_budget(budget))}</b> par jour et par campagne.</p>
+<form method="post" action="/setup/google-ads">{hidden}{field}<button type="submit">Modifier le maximum</button></form>"""
+                for acc in known["google"]:
+                    if not acc["present"]:
+                        state = "<span class='warn'>à reconnecter</span> (étape 2)"
+                    elif SCOPE_ADS in acc["meta"].get("granted_scopes", []):
+                        state = "<span class='ok'>autorisation Google Ads accordée</span>"
+                    elif acc["id"] == "primary":
+                        state = "<span class='warn'>autorisation Google Ads manquante. Cliquez sur « Reconnecter » (étape 2) en cochant toutes les cases.</span>"
+                    else:
+                        state = "sans autorisation Google Ads. Rien à faire si ce compte ne sert pas à Google Ads ; sinon, cliquez sur « Reconnecter » (étape 2) en cochant toutes les cases."
+                    body += f"""<div class="acct"><p><b>{esc(acc['label'])}</b> · {state}</p></div>"""
+                body += f"""<form method="post" action="/setup/google-ads-disable">{hidden}<button class="secondary" type="submit">Désactiver</button></form>"""
+            parts.append(f"""<section class="card"><h2>4. Google Ads (facultatif) – {title}</h2>
+{body}</section>""")
+
+        # 5. Connecteurs
+        ads_url = ads_note = ""
+        if budget is not None:
+            ads_url = f"\n<li>Google Ads : <code>{esc(base)}/google-ads/mcp</code></li>"
+            ads_note = "\n<p>Google Ads : le tunnel Cloudflare doit avoir une route <code>^/google-ads/</code> vers <code>http://gate:8080</code>, comme les deux autres.</p>"
+        parts.append(f"""<section class="card"><h2>5. Connecteurs Claude</h2>
 <p>Réglages Claude → <i>Connecteurs</i> → <i>Ajouter un connecteur personnalisé</i> :</p>
 <ul><li>Search Console + Bing : <code>{esc(base)}/gsc-bing/mcp</code></li>
-<li>Google Analytics 4 : <code>{esc(base)}/ga4/mcp</code></li></ul>
+<li>Google Analytics 4 : <code>{esc(base)}/ga4/mcp</code></li>{ads_url}</ul>{ads_note}
 <p class="sub">Ou une seule URL via un portail MCP Cloudflare (voir le README). Les services redémarrent automatiquement après chaque modification ici.</p></section>""")
 
         self._send(200, page("mcp-seo-geo-stack – configuration", "".join(parts)), {"Set-Cookie": self._set_cookie("setup_csrf", csrf, "Strict")})
@@ -686,7 +769,7 @@ class Handler(BaseHTTPRequestHandler):
             "client_id": cfg["client_id"],
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": " ".join(SCOPES),
+            "scope": " ".join(oauth_scopes(cfg)),
             "access_type": "offline",
             "prompt": prompt,
             "include_granted_scopes": "true",
@@ -757,6 +840,8 @@ class Handler(BaseHTTPRequestHandler):
                     "refresh_token": refresh_token,
                 }, indent=2))
                 if primary:
+                    if cfg.get("google_account", "").lower() != email.lower():
+                        cfg.pop("google_ads", None)  # nouveau propriétaire : à lui de réactiver Google Ads
                     cfg.update(google_account=email, granted_scopes=granted, connected_at=now)
                     if find(others, account_id):  # n'était que supplémentaire : pas de doublon
                         _remove(google_path(account_id))
@@ -810,6 +895,30 @@ class Handler(BaseHTTPRequestHandler):
         if not revoked:
             return self._flash_redirect(f"Compte Google{name} déconnecté, mais révocation non confirmée par Google : vérifiez myaccount.google.com/permissions.", error=True)
         self._flash_redirect(f"Compte Google{name} déconnecté" + (" et jeton révoqué." if token else "."))
+
+    def save_ads(self, form: dict):
+        """Active Google Ads, ou change le budget quotidien maximal s'il est déjà activé."""
+        budget = parse_budget(form.get("max_daily_budget", ""))
+        with self._owned() as cfg:
+            if not owner_linked(cfg):
+                return self._flash_redirect("Connectez d'abord le compte Google principal.", error=True)
+            if budget is None:
+                return self._flash_redirect(f"Budget maximal invalide : un montant de {BUDGET_MIN} à {BUDGET_MAX}, deux décimales au plus. Rien n'a été modifié.", error=True)
+            enabled = ads_budget(cfg) is not None
+            cfg["google_ads"] = {"max_daily_budget": budget}
+            save_setup(cfg)
+            bump_version()
+        if enabled:
+            return self._flash_redirect(f"Budget quotidien maximal par campagne : {format_budget(budget)}.")
+        self._flash_redirect(f"Google Ads activé, budget quotidien maximal par campagne : {format_budget(budget)}.\nCliquez maintenant sur « Reconnecter » (étape 2) et cochez toutes les cases pour accorder l'autorisation Google Ads.")
+
+    def disable_ads(self, form: dict):
+        with self._owned() as cfg:
+            cfg.pop("google_ads", None)
+            save_setup(cfg)
+            bump_version()
+        # Google ne retire pas une seule autorisation : le jeton déjà accordé la garde.
+        self._flash_redirect("Google Ads désactivé. L'autorisation déjà accordée reste enregistrée chez Google : pour la retirer aussi, utilisez « Déconnecter et révoquer » puis reconnectez le compte.")
 
     def _label_refused(self, form: dict, key: str = "") -> bool:
         """Refuse un libellé qui ressemble à une clé, sans jamais le répéter (page, URL, journaux)."""

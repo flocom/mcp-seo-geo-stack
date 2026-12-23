@@ -37,6 +37,7 @@
 //   MUX_REQUEST_TIMEOUT_MS délai maximal d'une requête relayée, remis à zéro à chaque progression (défaut 5 min)
 //   MUX_MAX_PROFILES      plusieurs comptes : processus au plus ; le moins récemment utilisé est arrêté (défaut 6, minimum 2)
 //   MUX_CATALOG_REFRESH_MS plusieurs comptes : délai minimal entre deux relectures des sites d'un compte (défaut 1 min)
+//   MUX_STDERR=1          recopie la sortie d'erreur des processus serveur, pour ceux qui n'y écrivent rien de privé
 //   MUX_DEBUG=1           recopie la sortie d'erreur des processus serveur dans les logs, et y nomme les comptes
 import http from "node:http";
 import { randomUUID } from "node:crypto";
@@ -159,7 +160,7 @@ class Backend {
         command: CFG.command,
         args: CFG.args,
         env: home ? { ...env, HOME: home } : env, // identifiants Google et clé Bing exportés par entrypoint.sh, ou ceux du profil
-        stderr: CFG.debug ? "inherit" : "ignore",
+        stderr: CFG.debug || process.env.MUX_STDERR === "1" ? "inherit" : "ignore",
       });
       await client.connect(transport, { timeout: 120_000 });
     } catch (err) {
@@ -268,18 +269,34 @@ async function dispatch(request, extra, resultSchema) {
 
 const BATCH = "x-mux-batch"; // en-tête interne : plusieurs requêtes, donc plusieurs réponses, dans un même POST
 
+// Le mux est le seul client que voit le processus : il lui dit si celui de la session affiche les fiches
+// MCP Apps (validation d'un changement Google Ads). Noté dans l'identifiant (UUID de version 8), que la
+// session garde quand elle est recréée. Un client plus récent le déclare à chaque requête.
+const UI = "io.modelcontextprotocol/ui";
+const CARDS_META = "mcp-seo-geo-stack/cards";
+const showsCards = (body) => [body].flat().some((m) => m?.method === "initialize" && m.params?.capabilities?.extensions?.[UI]);
+const newSessionId = (cards) => (cards ? randomUUID().replace(/^(.{14})4/, "$18") : randomUUID());
+
+function withCards(request, id) {
+  const { [CARDS_META]: forged, ...meta } = request.params?._meta ?? {};
+  if (id[14] !== "8" && !meta["io.modelcontextprotocol/clientCapabilities"]?.extensions?.[UI]) {
+    return forged === undefined ? request : { ...request, params: { ...request.params, _meta: meta } };
+  }
+  return { ...request, params: { ...request.params, _meta: { ...meta, [CARDS_META]: true } } };
+}
+
 const relay = (session, resultSchema) => (request, extra) => {
   // Un appel annulé n'a pas de réponse : sans cela, son flux resterait ouvert et sa session occupée.
   extra.signal.addEventListener("abort", () => {
     if (!extra.requestInfo?.headers[BATCH]) session.transport.closeSSEStream(extra.requestId);
   }, { once: true });
-  return abortable(dispatch(request, extra, resultSchema), giveUp.signal);
+  return abortable(dispatch(withCards(request, session.id), extra, resultSchema), giveUp.signal);
 };
 
 // --- Sessions HTTP -----------------------------------------------------------------------------
 
 let serverInfo, serverCapabilities, instructions;
-const sessions = new Map(); // id -> { server, transport, lastSeen, busy, streams, restored }
+const sessions = new Map(); // id -> { id, server, transport, lastSeen, busy, streams, restored }
 const restoring = new Map(); // id -> promesse de la session en cours de recréation
 const closedByClient = new Set(); // du plus ancien au plus récent
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/; // randomUUID()
@@ -289,9 +306,9 @@ function rememberClosed(id) {
   if (closedByClient.size > MAX_CLOSED) closedByClient.delete(closedByClient.values().next().value);
 }
 
-async function openSession(id = randomUUID()) {
+async function openSession(id) {
   const server = new Server(serverInfo, { capabilities: serverCapabilities, instructions });
-  const session = { server, transport: null, lastSeen: Date.now(), busy: 0, streams: 0, restored: false };
+  const session = { id, server, transport: null, lastSeen: Date.now(), busy: 0, streams: 0, restored: false };
   for (const [cap, requestSchema, resultSchema] of RELAYED) {
     if (serverCapabilities[cap]) server.setRequestHandler(requestSchema, relay(session, resultSchema));
   }
@@ -440,7 +457,7 @@ async function handle(req, res) {
   const body = req.method === "POST" ? await readJson(req) : undefined;
   if (!sid) {
     if (!isInitialize(body)) return sendJson(res, 400, rpcError(-32000, "Bad Request: No valid session ID provided"));
-    return makeRoom() ? serve(await openSession(), req, res, body) : tooMany(res);
+    return makeRoom() ? serve(await openSession(newSessionId(showsCards(body))), req, res, body) : tooMany(res);
   }
 
   let session = sessions.get(sid) ?? await restoring.get(sid);

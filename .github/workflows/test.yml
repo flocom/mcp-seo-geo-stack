@@ -30,7 +30,7 @@ jobs:
             echo "::endgroup::"
           done
       - name: Python syntax
-        run: python3 -m py_compile services/common/access_jwt.py services/setup/app.py services/gate/gate.py tests/access_token.py tests/test_setup_flow.py tests/test_gate.py tests/test_gate_sessions.py
+        run: python3 -m py_compile services/common/access_jwt.py services/setup/app.py services/gate/gate.py tests/access_token.py tests/test_setup_flow.py tests/test_gate.py tests/test_gate_sessions.py tests/test_google_ads.py services/google-ads/ads_server/*.py
       - name: Node syntax
         run: for f in tests/*.mjs services/mux/*.mjs; do echo "$f"; node --check "$f" || exit 1; done
       - name: Renovate config
@@ -53,6 +53,11 @@ jobs:
         run: python tests/test_gate_sessions.py
       - name: MCP launcher (waits for credentials, primary or additional accounts)
         run: bash tests/test_entrypoint.sh
+      - name: Google Ads server against a fake Google Ads API (accounts, previews, guards)
+        run: |
+          python -m venv "$RUNNER_TEMP/ads"
+          "$RUNNER_TEMP/ads/bin/pip" install --quiet --require-hashes -r services/google-ads/requirements.txt
+          "$RUNNER_TEMP/ads/bin/python" tests/test_google_ads.py
       - uses: actions/setup-node@v5
         with:
           node-version: "24"

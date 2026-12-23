@@ -8,6 +8,7 @@ Google login (state + PKCE S256 verified by the mock), callback, account lock,
 revocation, Bing key, restart signal (/data/.version) and file permissions, then
 several accounts: additional Google accounts and Bing keys, accounts.json manifest,
 and attacks: cookie tossing, ownership taken during a request, API key typed as a label.
+Also the Google Ads option: off by default, budget limit, extra scope, owner change.
 
     python3 tests/test_setup_flow.py
 """
@@ -44,6 +45,7 @@ CLIENT_SECRET = "GOCSPX-test-secret"
 GOOD_BING_KEY = "GOODKEY0123456789ABCDEF"
 GSC = "https://www.googleapis.com/auth/webmasters.readonly"
 GA = "https://www.googleapis.com/auth/analytics.readonly"
+ADS = "https://www.googleapis.com/auth/adwords"
 
 
 # --------------------------------------------------------------------------- #
@@ -525,7 +527,8 @@ def test_security(env):
                    ("Google disconnect", "/setup/google-disconnect", {}),
                    ("Bing key", "/setup/bing", {"bing_api_key": "EVILKEY0123456789"}), ("Bing deletion", "/setup/bing", {"delete": "1"}),
                    ("Bing addition", "/setup/bing-add", {"bing_api_key": "EVILKEY0123456789"}),
-                   ("Bing label", "/setup/bing", {"id": b2, "label": "evil"}))
+                   ("Bing label", "/setup/bing", {"id": b2, "label": "evil"}),
+                   ("Google Ads", "/setup/google-ads", {"max_daily_budget": "99999"}), ("Google Ads deactivation", "/setup/google-ads-disable", {}))
         for name, url, form in writers:
             c, path = launch()
             finish = hold(Client(c.port, email=colleague), url, **form)
@@ -561,7 +564,7 @@ def test_security(env):
             thread.join()
         Mock.revoke_delay = 0
         check("ownership checked again under the write lock, by every action", waiting and answers == {n: 403 for n, *_ in writers}
-              and json.loads(read(path("setup.json"))) == cfg and not os.path.exists(path("bing_api_key")), answers)
+              and json.loads(read(path("setup.json"))) == cfg and not os.path.exists(path("bing_api_key")) and not os.path.exists(path("google_ads.json")), answers)
 
         c, path = launch()
         rival = Client(c.port, email=colleague)
@@ -618,6 +621,129 @@ def test_security(env):
             stop()
     text = "".join(logs)
     check("no key in the logs, no unhandled error", "Traceback" not in text and not any(k in text for k in (hexkey, longkey, GOOD_BING_KEY)), text[-1500:])
+
+
+def test_google_ads(env, port):
+    """Google Ads option: off by default, then enabled, changed, disabled, and dropped with the owner."""
+    data = tempfile.mkdtemp(prefix="seo-ads-")
+    proc = start_app(dict(env, DATA_DIR=data), port)
+    files = ("setup.json", "google_ads.json", ".version")
+    ads_file = os.path.join(data, "google_ads.json")
+    connector, full_scope = "/google-ads/mcp", f"openid email {GSC} {GA} {ADS}"
+    client = "client@example.net"
+
+    def read(name):
+        with open(os.path.join(data, name), encoding="utf-8") as fh:
+            return fh.read()
+
+    def state():
+        return [read(f) if os.path.exists(os.path.join(data, f)) else None for f in files]
+
+    def home():
+        return c.req("GET", "/setup")[2]
+
+    def card():
+        return home().split("4. Google Ads", 1)[1].split("5. Connecteurs", 1)[0]
+
+    try:
+        c = Client(port)
+        c.post("/setup/google-client", client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
+        before = state()
+        _, h, _ = c.post("/setup/google-ads", max_daily_budget="50")
+        check("ads: refused before the owner is linked, no card", c.flash(h)[1] and state() == before and "4. Google Ads" not in home(), c.flash(h))
+
+        # --- Disabled by default
+        q, _ = c.login()
+        q2, _ = c.add(client)
+        body = home()
+        check("ads: scope not requested by default", {*q["scope"].split()} == {*q2["scope"].split()} == {"openid", "email", GSC, GA}, (q["scope"], q2["scope"]))
+        check("ads: disabled by default, no file, no key, no connector URL", not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and connector not in body)
+        check("ads: card offers to enable, default maximum 50", "Activer Google Ads" in body and 'value="50"' in card() and "google-ads-disable" not in body and "5. Connecteurs Claude" in body)
+
+        # --- Refused requests
+        before = state()
+        for url in ("/setup/google-ads", "/setup/google-ads-disable"):
+            _, h, _ = c.post(url, max_daily_budget="70", csrf="wrong")
+            check(f"ads: {url} with bad CSRF token refused", c.flash(h)[1] and state() == before, c.flash(h))
+            st, _, _ = c.req("POST", url, {"csrf": c.csrf(), "max_daily_budget": "70"}, Sec_Fetch_Site="cross-site")
+            check(f"ads: {url} from another site refused", st == 403 and state() == before, st)
+            st, _, _ = Client(port, email=client).req("POST", url, {"csrf": "x", "max_daily_budget": "70"})
+            check(f"ads: {url} refused to another Access identity", st == 403 and state() == before, st)
+            st, _, _ = c.req("GET", url)
+            check(f"ads: {url} is POST only", st == 404 and state() == before, st)
+
+        # --- Enable
+        _, h, _ = c.post("/setup/google-ads", max_daily_budget="50")
+        msg, err = c.flash(h)
+        check("ads: enabled, asks to reconnect", not err and "Reconnecter" in msg, msg)
+        check("ads: file holds only the maximum, mode 0600", json.loads(read("google_ads.json")) == {"max_daily_budget": 50} and mode(ads_file) == 0o600, read("google_ads.json"))
+        check("ads: setup.json updated, restart signalled", json.loads(read("setup.json"))["google_ads"] == {"max_daily_budget": 50} and read(".version") != before[2])
+        body, text = home(), card()
+        check("ads: connector URL and tunnel route shown", f"http://127.0.0.1:{port}{connector}" in body and "^/google-ads/" in body and "http://gate:8080" in body)
+        check("ads: missing permission flagged for the primary, neutral for the additional account",
+              text.count("autorisation Google Ads manquante") == 1 and text.count("sans autorisation Google Ads") == 1 and text.count("class='warn'") == 1, text)
+        check("ads: other scope warnings unchanged", "manquantes" not in body)
+
+        # --- Scope requested, then granted
+        q, _ = c.login()
+        check("ads: scope requested on login", q["scope"].split() == ["openid", "email", GSC, GA, ADS], q["scope"])
+        check("ads: still flagged when the box was left unticked", "autorisation Google Ads manquante" in card())
+        Mock.scope = full_scope
+        c.login()
+        text = card()
+        check("ads: no warning once granted", "class='warn'" not in text and text.count("autorisation Google Ads accordée") == 1 and text.count("sans autorisation Google Ads") == 1, text)
+        q, _ = c.add(client, email=client)
+        text = card()
+        check("ads: scope requested on google-add", ADS in q["scope"].split(), q["scope"])
+        check("ads: granted for both accounts", text.count("autorisation Google Ads accordée") == 2 and "sans autorisation" not in text, text)
+
+        # --- Maximum
+        for raw, stored in (("120", "120"), ("49,99", "49.99"), ("49.5", "49.5"), (" 75,00 ", "75"), ("1", "1"), ("100000", "100000"), ("100000.00", "100000")):
+            before = read(".version")
+            _, h, _ = c.post("/setup/google-ads", max_daily_budget=raw)
+            check(f"ads: maximum {raw!r} accepted", not c.flash(h)[1] and read("google_ads.json") == f'{{"max_daily_budget": {stored}}}'
+                  and json.loads(read("setup.json"))["google_ads"] == json.loads(read("google_ads.json")) and read(".version") != before, read("google_ads.json"))
+        c.post("/setup/google-ads", max_daily_budget="49,5")
+        check("ads: current maximum shown", "<b>49,50</b>" in card() and 'value="49,50"' in card(), card())
+        before = state()
+        for kind, values in (("empty", ("", " ")), ("not a number", ("abc", "<b>5</b>", "5 €", "0x10", "\uff15\uff10")), ("NaN or infinite", ("NaN", "nan", "inf", "Infinity", "-inf")),
+                             ("exponent", ("1e3", "1E3", "5e-1")), ("signed", ("-5", "+5")), ("too low", ("0", "0,99", "0.00")), ("too high", ("100000,01", "100001", "9" * 400)),
+                             ("too many decimals", ("10.123", "10,000")), ("bad separators", ("1,000.50", "1 000", "10.", ".5", "1.2.3", "1_000"))):
+            answers = {v: c.flash(c.post("/setup/google-ads", max_daily_budget=v)[1]) for v in values}
+            check(f"ads: maximum refused, nothing changed ({kind})", all(err for _, err in answers.values()) and state() == before, answers)
+        _, h, _ = c.post("/setup/google-ads")
+        check("ads: maximum refused, nothing changed (field missing)", c.flash(h)[1] and state() == before, c.flash(h))
+
+        # --- Other settings leave it alone; primary disconnected: owner unchanged, option kept
+        c.post("/setup/bing", bing_api_key=GOOD_BING_KEY)
+        c.post("/setup/google-disconnect")
+        check("ads: kept, and can still be disabled, while the owner's account is disconnected", json.loads(read("google_ads.json")) == {"max_daily_budget": 49.5} and "4. Google Ads" in home())
+        q, _ = c.login()
+        check("ads: kept when the same owner reconnects", ADS in q["scope"].split() and json.loads(read("google_ads.json")) == {"max_daily_budget": 49.5}, q["scope"])
+
+        # --- Disable
+        before = read(".version")
+        _, h, _ = c.post("/setup/google-ads-disable")
+        check("ads: disabling removes the file and the key, restart signalled", not c.flash(h)[1] and not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and read(".version") != before, c.flash(h))
+        Mock.scope = f"openid email {GSC} {GA}"
+        q, _ = c.login()
+        check("ads: scope and connector URL gone once disabled", ADS not in q["scope"].split() and connector not in home() and "Activer Google Ads" in home(), q["scope"])
+
+        # --- Owner reset (google_account removed from setup.json): the next owner opts in again
+        c.post("/setup/google-ads", max_daily_budget="80")
+        cfg = json.loads(read("setup.json"))
+        cfg.pop("google_account")
+        with open(os.path.join(data, "setup.json"), "w") as fh:
+            json.dump(cfg, fh)
+        c, Mock.email = Client(port, email="new@example.com"), "new@example.com"
+        q, (_, h, _) = c.login()
+        check("ads: owner reset removes the file and the key, scope not requested from the new owner", not c.flash(h)[1] and json.loads(read("setup.json"))["google_account"] == "new@example.com"
+              and not os.path.exists(ads_file) and "google_ads" not in json.loads(read("setup.json")) and ADS not in q["scope"].split() and connector not in home(), q["scope"])
+    finally:
+        Mock.email, Mock.scope = OWNER, f"openid email {GSC} {GA}"
+        proc.kill()
+        _, stderr = proc.communicate()
+    check("ads: no unhandled error", "Traceback" not in stderr, stderr[-1500:])
 
 
 def test_legacy(env, port):
@@ -869,6 +995,7 @@ def main() -> int:
         st, h, _ = c.post("/setup/google-disconnect")
         check("disconnect revokes and deletes token", refresh in Mock.revoked and not os.path.exists(cred), c.flash(h))
 
+        test_google_ads(env, free_port())
         test_legacy(env, free_port())
         test_security(env)
 
