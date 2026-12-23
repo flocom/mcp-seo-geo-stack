@@ -33,7 +33,7 @@ volume ads-log (/var/log/google-ads) : changes.jsonl (journal des changements Go
 
 | Service | Rôle |
 |---|---|
-| `setup` | Page de configuration et flux OAuth web (redirection vers `https://<domaine>/setup/callback`). Écrit dans le volume. Python, bibliothèque standard uniquement. |
+| `setup` | Page de configuration et flux OAuth web (redirection vers `https://<domaine>/setup/callback`). Écrit dans le volume. Peut ajouter au tunnel les routes absentes. Python, bibliothèque standard uniquement. |
 | `gate` | Seul accès aux serveurs MCP. Vérifie le JWT Cloudflare Access de chaque requête, ne laisse passer que le propriétaire (le premier compte Google lié dans `/setup`), puis relaie la requête en continu vers `gsc-bing`, `ga4` ou `google-ads`. Python, bibliothèque standard uniquement. |
 | `gsc-bing` | Paquet npm `search-console-mcp`, exposé en Streamable HTTP par `mux`, le multiplexeur du dépôt (`services/mux`). |
 | `ga4` | Serveur officiel de Google, paquet PyPI `analytics-mcp`, exposé en Streamable HTTP par `mux`. |
@@ -127,6 +127,10 @@ Dans **Cloudflare One / Zero Trust → Networks → Tunnels** :
 Les noms `setup` et `gate` sont résolus sur le réseau Docker interne de la stack. Les serveurs MCP ne sont pas joignables par le tunnel : seul `gate` y accède.
 
 Facultatif mais recommandé : dans les réglages de chaque route, section *Access*, activez **Protect with Access** (`originRequest.access.required`) avec le nom de votre équipe et l'AUD de l'application. `cloudflared` rejette alors toute requête sans jeton Access valide avant même qu'elle n'atteigne les conteneurs. Laissez la catch-all par défaut (`http_status:404`).
+
+### Routes ajoutées par /setup
+
+Une fois `/setup` accessible, sa section 5 peut ajouter les autres routes à votre place, par exemple celle de Google Ads. Créez un [jeton API Cloudflare](https://dash.cloudflare.com/profile/api-tokens) personnalisé avec la seule autorisation **Compte → Cloudflare Tunnel → Modifier**, collez-le et cliquez sur **Ajouter les routes**. Les routes existantes ne changent pas, et les nouvelles reprennent leur protection Access. Le jeton sert une fois et n'est pas enregistré : supprimez-le ensuite chez Cloudflare, car il donne accès à tous les tunnels du compte.
 
 ## 3. Application Cloudflare Access
 
@@ -263,7 +267,7 @@ Le service `google-ads` permet à Claude de lire et de modifier vos campagnes Go
 | Explorer | oui | 2 880 | non |
 | Basic (après validation de la marque par Google) | oui | 15 000 | oui |
 
-4. Ajoutez la route `^/google-ads/` au [tunnel Cloudflare](#2-tunnel-cloudflare).
+4. Ajoutez la route `^/google-ads/` au tunnel Cloudflare : sur `/setup`, section 5, avec un [jeton API Cloudflare](#routes-ajoutées-par-setup), ou [à la main](#2-tunnel-cloudflare).
 5. Sur `/setup`, section 4, choisissez le budget quotidien maximal par campagne et cliquez sur **Activer Google Ads**.
 6. Dans la section 2, cliquez sur **Reconnecter** pour chaque compte Google qui sert à Google Ads, et cochez toutes les cases. La section 4 indique ensuite quels comptes ont l'autorisation.
 7. Ajoutez le connecteur Google Ads [dans Claude](#6-ajouter-le-connecteur-dans-claude).
@@ -367,7 +371,7 @@ docker run --rm -v mcp-seo-geo-stack_seo-data:/data:ro -v "$PWD":/out alpine tar
 |---|---|
 | `502` sur `/gsc-bing/mcp` ou `/ga4/mcp` | Le service attend la configuration : finissez `/setup`, puis consultez `docker compose logs gsc-bing ga4`. |
 | `502` sur `/google-ads/mcp` | Google Ads n'est pas activé sur `/setup` (section 4), ou le service est en erreur : consultez `docker compose logs google-ads`. |
-| `404` sur `/google-ads/mcp` | Le tunnel n'a pas de route `^/google-ads/` (voir [étape 2](#2-tunnel-cloudflare)). |
+| `404` sur `/google-ads/mcp` | Le tunnel n'a pas de route `^/google-ads/` (voir [Routes ajoutées par /setup](#routes-ajoutées-par-setup)). |
 | « the Google Ads permission was not granted » | Sur `/setup`, cliquez sur **Reconnecter** pour ce compte et cochez toutes les cases. |
 | « only has Test access to the Google Ads API » | Demandez l'accès Explorer ou Basic (voir [L'activer](#lactiver)). |
 | « the Google Ads API is not enabled » | Activez-la dans le projet Google Cloud du client OAuth. |

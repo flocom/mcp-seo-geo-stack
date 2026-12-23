@@ -8,7 +8,8 @@ Google login (state + PKCE S256 verified by the mock), callback, account lock,
 revocation, Bing key, restart signal (/data/.version) and file permissions, then
 several accounts: additional Google accounts and Bing keys, accounts.json manifest,
 and attacks: cookie tossing, ownership taken during a request, API key typed as a label.
-Also the Google Ads option: off by default, budget limit, extra scope, owner change.
+Also the Google Ads option: off by default, budget limit, extra scope, owner change,
+and the Cloudflare tunnel routes added with a one-time API token.
 
     python3 tests/test_setup_flow.py
 """
@@ -46,6 +47,9 @@ GOOD_BING_KEY = "GOODKEY0123456789ABCDEF"
 GSC = "https://www.googleapis.com/auth/webmasters.readonly"
 GA = "https://www.googleapis.com/auth/analytics.readonly"
 ADS = "https://www.googleapis.com/auth/adwords"
+CF_ACCOUNT, CF_TUNNEL = "a" * 32, "11111111-2222-3333-4444-555555555555"
+CF_TOKEN = "cfut_" + "T0ken-_" * 6
+TUNNEL_TOKEN = base64.b64encode(json.dumps({"a": CF_ACCOUNT, "t": CF_TUNNEL, "s": "TUNNELSECRET"}).encode()).decode()
 
 
 # --------------------------------------------------------------------------- #
@@ -60,6 +64,9 @@ class Mock:
     revoke_response = (200, {})       # dict: sent as JSON, bytes: sent as is
     revoke_delay = 0
     scope = f"openid email {GSC} {GA}"
+    tunnel: dict = {}                 # Cloudflare tunnel configuration
+    tunnel_puts: list[dict] = []
+    tunnel_put_status = 200
 
 
 class MockHandler(BaseHTTPRequestHandler):
@@ -106,8 +113,24 @@ class MockHandler(BaseHTTPRequestHandler):
             return self._json(*Mock.revoke_response)
         self._json(404, {})
 
+    def _tunnel(self, status=200):
+        if self.path != f"/cf/accounts/{CF_ACCOUNT}/cfd_tunnel/{CF_TUNNEL}/configurations":
+            return self._json(404, {"success": False, "errors": [{"code": 7003}], "result": None})
+        if self.headers.get("Authorization") != f"Bearer {CF_TOKEN}":
+            return self._json(403, {"success": False, "errors": [{"code": 10000, "message": "Authentication error"}], "result": None})
+        self._json(status, {"success": status == 200, "errors": [], "result": Mock.tunnel})
+
+    def do_PUT(self):
+        sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        Mock.tunnel_puts.append(sent)
+        if Mock.tunnel_put_status == 200:
+            Mock.tunnel = {**Mock.tunnel, **sent}
+        self._tunnel(Mock.tunnel_put_status)
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.startswith("/cf/"):
+            return self._tunnel()
         if path == "/certs":
             return self._json(200, KEY.jwks())
         if path == "/userinfo":
@@ -168,9 +191,10 @@ class Client:
         return (params.get("msg") or params.get("err") or [""])[0], "err" in params
 
     def csrf(self):
-        if "setup_csrf" not in self.jar:
+        name = "__Host-setup_csrf" if self.host else "setup_csrf"
+        if name not in self.jar:
             self.req("GET", "/setup")
-        return self.jar["setup_csrf"]
+        return self.jar[name]
 
     def post(self, path, **form):
         form.setdefault("csrf", self.csrf())
@@ -623,6 +647,72 @@ def test_security(env):
     check("no key in the logs, no unhandled error", "Traceback" not in text and not any(k in text for k in (hexkey, longkey, GOOD_BING_KEY)), text[-1500:])
 
 
+def test_tunnel_routes(env, port):
+    """Missing tunnel routes added with an API token that is used once and never stored."""
+    data = tempfile.mkdtemp(prefix="seo-tunnel-")
+    proc = start_app(dict(env, DATA_DIR=data), port)
+    host, access = "seo.example.com", {"access": {"required": True, "teamName": "e2e", "audTag": ["x"]}}
+    gate = lambda name: {"hostname": host, "path": f"^/{name}/", "service": "http://gate:8080", "originRequest": access}  # noqa: E731
+    setup_rule = {"hostname": host, "path": "^/setup", "service": "http://setup:8080"}
+    other, last = {"hostname": "blog.example.com", "service": "http://blog:80"}, {"service": "http_status:404"}
+
+    def run(ingress, token=CF_TOKEN, source="cloudflare", put_status=200, client=None):
+        Mock.tunnel = {"source": source, "version": 3, "config": {"ingress": ingress, "warp-routing": {"enabled": True}, "originRequest": {"connectTimeout": 9}}}
+        Mock.tunnel_puts, Mock.tunnel_put_status = [], put_status
+        _, h, _ = (client or c).post("/setup/tunnel-routes", cloudflare_token=token)
+        return (client or c).flash(h)
+
+    try:
+        c = Client(port, host=host)
+        page = c.req("GET", "/setup")[2]
+        check("tunnel: page offers the button and the manual way", "/setup/tunnel-routes" in page and "^/google-ads/" in page and "http://gate:8080" in page)
+        msg, err = run([setup_rule, gate("gsc-bing"), gate("ga4"), other, last])
+        sent = Mock.tunnel_puts[0]["config"] if Mock.tunnel_puts else {}
+        check("tunnel: only the missing route is added, with the same Access protection, the rest untouched", not err and len(Mock.tunnel_puts) == 1 and sent == {
+            "ingress": [setup_rule, gate("gsc-bing"), gate("ga4"), other, gate("google-ads"), last], "warp-routing": {"enabled": True}, "originRequest": {"connectTimeout": 9}}, (msg, sent))
+        files = "".join(open(os.path.join(root, f), encoding="utf-8").read() for root, _, names in os.walk(data) for f in names)
+        check("tunnel: neither the API token nor the tunnel token is stored or shown", CF_TOKEN not in files + msg + c.req("GET", "/setup")[2] and "TUNNELSECRET" not in files + page and TUNNEL_TOKEN not in files + page)
+        check("tunnel: page says the routes are in place", "Routes en place" in c.req("GET", "/setup")[2])
+        msg, err = run(Mock.tunnel["config"]["ingress"])
+        check("tunnel: nothing sent when nothing is missing", not err and not Mock.tunnel_puts and "Aucune route" in msg, msg)
+
+        everything = {"hostname": host, "service": "http://setup:8080"}
+        run([gate("gsc-bing"), gate("ga4"), everything, last])
+        check("tunnel: route placed before one that would catch it", Mock.tunnel["config"]["ingress"][2:4] == [gate("google-ads"), everything], Mock.tunnel)
+        run([gate("gsc-bing"), gate("ga4"), {"hostname": "*.example.com", "service": "http://x"}, last])
+        check("tunnel: same before a wildcard host", Mock.tunnel["config"]["ingress"][2] == gate("google-ads"), Mock.tunnel)
+        custom = {"hostname": host, "path": "/google-ads", "service": "http://mine:9"}
+        msg, err = run([gate("gsc-bing"), gate("ga4"), custom, last])
+        check("tunnel: a route the owner sent elsewhere is left alone and reported", not err and not Mock.tunnel_puts and "^/google-ads/" in msg, msg)
+
+        for name, args in {"other tunnel": ([other, last],), "wrong API token": ([setup_rule, last], "x" * 40), "not a token": ([setup_rule, last], "a b\r\nX: y"),
+                           "locally managed tunnel": ([setup_rule, last], CF_TOKEN, "local"), "no configuration": (None,)}.items():
+            msg, err = run(*args)
+            check(f"tunnel: {name} refused, nothing sent", err and not Mock.tunnel_puts and "Rien n'a été modifié" in msg, msg)
+        msg, err = run([setup_rule, last], put_status=500)
+        check("tunnel: unconfirmed change is not reported as done", err and "pas confirmé" in msg, msg)
+
+        c.jar.clear()
+        Mock.tunnel_puts = []
+        for name, kw, form in (("bad CSRF token", {}, {"csrf": "wrong"}), ("another site", {"Sec_Fetch_Site": "cross-site"}, {"csrf": c.csrf()})):
+            c.req("POST", "/setup/tunnel-routes", {**form, "cloudflare_token": CF_TOKEN}, **kw)
+            check(f"tunnel: {name} refused", not Mock.tunnel_puts)
+    finally:
+        proc.terminate()
+        _, logs = proc.communicate(timeout=5)
+    check("tunnel: tokens never logged", CF_TOKEN not in logs and "TUNNELSECRET" not in logs and TUNNEL_TOKEN not in logs)
+
+    proc = start_app(dict(env, DATA_DIR=data, CLOUDFLARE_TUNNEL_TOKEN="dummy"), port)
+    try:
+        c = Client(port, host=host)
+        page = c.req("GET", "/setup")[2]
+        _, h, _ = c.post("/setup/tunnel-routes", cloudflare_token=CF_TOKEN)
+        check("tunnel: unreadable tunnel token leaves the manual way only", "/setup/tunnel-routes" not in page and "^/google-ads/" in page and c.flash(h)[1])
+    finally:
+        proc.terminate()
+        proc.communicate(timeout=5)
+
+
 def test_google_ads(env, port):
     """Google Ads option: off by default, then enabled, changed, disabled, and dropped with the owner."""
     data = tempfile.mkdtemp(prefix="seo-ads-")
@@ -630,7 +720,7 @@ def test_google_ads(env, port):
     files = ("setup.json", "google_ads.json", ".version")
     ads_file = os.path.join(data, "google_ads.json")
     connector, full_scope = "/google-ads/mcp", f"openid email {GSC} {GA} {ADS}"
-    to_enable = "/google-ads/mcp</code> · <span class='warn'>activez d'abord Google Ads"  # connector listed, but not usable yet
+    to_enable = "<h3>Google Ads</h3><div class=\"state\"><span class='warn'>activez d'abord Google Ads"  # connector listed, but not usable yet
     client = "client@example.net"
 
     def read(name):
@@ -651,7 +741,7 @@ def test_google_ads(env, port):
         c.post("/setup/google-client", client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
         before = state()
         _, h, _ = c.post("/setup/google-ads", max_daily_budget="50")
-        check("ads: refused before the owner is linked, no card", c.flash(h)[1] and state() == before and "4. Google Ads" not in home(), c.flash(h))
+        check("ads: refused before the owner is linked, not offered", c.flash(h)[1] and state() == before and "/setup/google-ads" not in home(), c.flash(h))
 
         # --- Disabled by default
         q, _ = c.login()
@@ -783,6 +873,7 @@ def main() -> int:
                SETUP_GOOGLE_TOKEN_URL=f"{base}/token", SETUP_GOOGLE_REVOKE_URL=f"{base}/revoke",
                SETUP_GOOGLE_USERINFO_URL=f"{base}/userinfo", SETUP_GSC_SITES_URL=f"{base}/gsc",
                SETUP_GA_SUMMARIES_URL=f"{base}/ga", SETUP_BING_SITES_URL=f"{base}/bing?apikey=",
+               SETUP_CLOUDFLARE_API=f"{base}/cf", CLOUDFLARE_TUNNEL_TOKEN=TUNNEL_TOKEN,
                ACCESS_TEAM_DOMAIN="e2e.cloudflareaccess.com", ACCESS_AUD=DEFAULT_AUD,
                ACCESS_CERTS_URL=f"{base}/certs")
     env.pop("SETUP_REQUIRE_ACCESS", None)
@@ -996,6 +1087,7 @@ def main() -> int:
         st, h, _ = c.post("/setup/google-disconnect")
         check("disconnect revokes and deletes token", refresh in Mock.revoked and not os.path.exists(cred), c.flash(h))
 
+        test_tunnel_routes(env, free_port())
         test_google_ads(env, free_port())
         test_legacy(env, free_port())
         test_security(env)

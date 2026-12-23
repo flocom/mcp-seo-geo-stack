@@ -21,6 +21,12 @@ x-service: &service
     driver: json-file
     options: { max-size: "10m", max-file: "3" }
 
+# Vérification des jetons Cloudflare Access (voir .env.example). Sans ces deux
+# valeurs, setup et gate refusent tout.
+x-access: &access
+  ACCESS_TEAM_DOMAIN: ${ACCESS_TEAM_DOMAIN:-}
+  ACCESS_AUD: ${ACCESS_AUD:-}
+
 services:
   setup:
     <<: *service
@@ -29,11 +35,10 @@ services:
       dockerfile: services/setup/Dockerfile
       platforms: [linux/arm64]
     image: ${IMAGE_PREFIX:-mcp-seo-geo-stack}/setup:${IMAGE_TAG:-latest}
-    environment: &access
-      # Vérification des jetons Cloudflare Access (voir .env.example). Sans ces deux
-      # valeurs, setup et gate refusent tout.
-      ACCESS_TEAM_DOMAIN: ${ACCESS_TEAM_DOMAIN:-}
-      ACCESS_AUD: ${ACCESS_AUD:-}
+    environment:
+      <<: *access
+      # Pour savoir à quel tunnel ajouter les routes manquantes (étape 5 de la page).
+      CLOUDFLARE_TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     volumes:
       - seo-data:/data
 

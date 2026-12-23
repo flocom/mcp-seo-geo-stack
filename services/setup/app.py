@@ -14,6 +14,8 @@
 - Option Google Ads, désactivée par défaut : une fois activée, la connexion Google
   demande aussi l'autorisation adwords, et /data/google_ads.json (non secret) donne
   le budget quotidien maximal par campagne. Ce fichier n'existe que si elle est activée.
+- Ajoute au tunnel Cloudflare les routes manquantes vers gate, avec un jeton API saisi par
+  le propriétaire. Ce jeton sert une fois et n'est ni enregistré ni journalisé.
 
 Bibliothèque standard uniquement : aucune dépendance à maintenir.
 """
@@ -72,8 +74,14 @@ GOOGLE_REVOKE_URL = _E("SETUP_GOOGLE_REVOKE_URL", "https://oauth2.googleapis.com
 GOOGLE_USERINFO_URL = _E("SETUP_GOOGLE_USERINFO_URL", "https://openidconnect.googleapis.com/v1/userinfo")
 GSC_SITES_URL = _E("SETUP_GSC_SITES_URL", "https://www.googleapis.com/webmasters/v3/sites")
 GA_SUMMARIES_URL = _E("SETUP_GA_SUMMARIES_URL", "https://analyticsadmin.googleapis.com/v1beta/accountSummaries?pageSize=200")
+CLOUDFLARE_API = _E("SETUP_CLOUDFLARE_API", "https://api.cloudflare.com/client/v4")
 BING_SITES_URL = _E("SETUP_BING_SITES_URL", "https://ssl.bing.com/webmaster/api.svc/json/GetUserSites?apikey=")
 
+# Jeton du tunnel, lu ici seulement pour savoir quel tunnel de quel compte Cloudflare sert cette page.
+TUNNEL_TOKEN = _E("CLOUDFLARE_TUNNEL_TOKEN", "")
+GATE_SERVICE = "http://gate:8080"
+GATE_PREFIXES = ("gsc-bing", "ga4", "google-ads")
+CF_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{30,200}")
 HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(:\d{1,5})?$")
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9-]+\.apps\.googleusercontent\.com$")
 BING_KEY_RE = re.compile(r"^[A-Za-z0-9]{16,128}$")
@@ -291,14 +299,18 @@ def missing_scopes(granted: list[str]) -> list[str]:
 # --------------------------------------------------------------------------- #
 # HTTP vers Google / Bing
 # --------------------------------------------------------------------------- #
-def _http(url: str, data: dict | None = None, token: str | None = None, timeout: int = 15):
-    body = urllib.parse.urlencode(data).encode() if data is not None else None
-    req = urllib.request.Request(url, data=body)
+def _http(url: str, data: dict | None = None, token: str | None = None, timeout: int = 15, put: dict | None = None):
+    """POST de data (formulaire), PUT de put (JSON) ou GET."""
+    if put is not None:
+        body, ctype = json.dumps(put).encode(), "application/json"
+    else:
+        body, ctype = urllib.parse.urlencode(data).encode() if data is not None else None, "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body, method="PUT" if put is not None else None)
     req.add_header("User-Agent", "mcp-seo-geo-stack-setup")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     if body is not None:
-        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+        req.add_header("Content-Type", ctype)
     try:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -354,21 +366,135 @@ def check_bing(key: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Routes du tunnel Cloudflare
+# --------------------------------------------------------------------------- #
+class TunnelError(Exception):
+    """Rien n'a été modifié ; le message est montré au propriétaire."""
+
+
+def tunnel_ids() -> tuple[str, str] | None:
+    """(compte, tunnel) d'après le jeton du tunnel ; None s'il est absent ou illisible."""
+    try:
+        data = json.loads(base64.b64decode(TUNNEL_TOKEN + "=" * (-len(TUNNEL_TOKEN) % 4)))
+        account, tunnel = str(data["a"]), str(data["t"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return (account, tunnel) if re.fullmatch(r"[0-9a-f]{32}", account) and re.fullmatch(r"[0-9a-f-]{36}", tunnel) else None
+
+
+def first_rule(ingress: list[dict], host: str, path: str) -> int:
+    """Position de la règle que cloudflared applique à cette adresse : la première qui convient."""
+    for index, rule in enumerate(ingress):
+        name, pattern = str(rule.get("hostname") or "").lower(), rule.get("path")
+        if name not in ("", "*", host) and not (name.startswith("*.") and host.endswith(name[1:])):
+            continue
+        try:
+            if not pattern or re.search(pattern, path):
+                return index
+        except re.error:  # expression propre à Go : dans le doute, notre route passe devant
+            return index
+    return len(ingress)
+
+
+def with_gate_routes(ingress: list[dict], host: str) -> tuple[list[dict], list[str], list[str]]:
+    """Règles complétées, routes ajoutées, et routes que le propriétaire a dirigées ailleurs (laissées telles quelles)."""
+    ours = [rule for rule in ingress if str(rule.get("hostname") or "").lower() == host]
+    if not ours:
+        raise TunnelError(f"Ce tunnel n'a aucune route pour {host} : ce n'est pas lui qui sert cette page. Rien n'a été modifié.")
+    to_gate = [rule for rule in ours if str(rule.get("service", "")).rstrip("/") == GATE_SERVICE]
+    # Même protection Access que les routes existantes (originRequest.access).
+    origin = (to_gate or ours)[0].get("originRequest")
+    ingress, added, elsewhere = list(ingress), [], []
+    for prefix in GATE_PREFIXES:
+        index = first_rule(ingress, host, f"/{prefix}/mcp")
+        rule = ingress[index] if index < len(ingress) else {}
+        if str(rule.get("service", "")).rstrip("/") == GATE_SERVICE:
+            continue
+        if rule.get("path") and rule in ours:
+            elsewhere.append(f"^/{prefix}/")
+            continue
+        new = {"hostname": host, "path": f"^/{prefix}/", "service": GATE_SERVICE}
+        ingress.insert(index, {**new, "originRequest": origin} if origin else new)
+        added.append(f"^/{prefix}/")
+    return ingress, added, elsewhere
+
+
+def add_tunnel_routes(host: str, token: str) -> tuple[list[str], list[str]]:
+    ids = tunnel_ids()
+    if not ids:
+        raise TunnelError("CLOUDFLARE_TUNNEL_TOKEN est absent ou illisible dans .env : ajoutez la route à la main.")
+    url = f"{CLOUDFLARE_API}/accounts/{ids[0]}/cfd_tunnel/{ids[1]}/configurations"
+
+    def call(put: dict | None = None) -> dict:
+        status, payload = _http(url, token=token, put=put)
+        if status == 200 and payload.get("success") and isinstance(payload.get("result"), dict):
+            return payload["result"]
+        if status in (400, 401, 403):
+            raise TunnelError(f"Cloudflare a refusé ce jeton ({status}). Il lui faut l'autorisation « Cloudflare Tunnel » en modification, sur le compte qui contient le tunnel. Rien n'a été modifié.")
+        if put is not None and (status == 0 or status >= 500 or status == 200):
+            raise TunnelError("Cloudflare n'a pas confirmé le changement : regardez les routes du tunnel avant de recommencer.")
+        raise TunnelError(f"Cloudflare a répondu par une erreur ({status or 'injoignable'}). Rien n'a été modifié.")
+
+    result = call()
+    config = result.get("config")
+    ingress = config.get("ingress") if isinstance(config, dict) else None
+    if result.get("source") == "local" or not isinstance(ingress, list) or not all(isinstance(rule, dict) for rule in ingress):
+        raise TunnelError("Les routes de ce tunnel ne sont pas gérées dans le tableau de bord Cloudflare. Rien n'a été modifié.")
+    ingress, added, elsewhere = with_gate_routes(ingress, host)
+    if added:
+        call({"config": {**config, "ingress": ingress}})  # remplace toute la configuration : tout le reste est renvoyé tel quel
+    return added, elsewhere
+
+
+# --------------------------------------------------------------------------- #
 # Rendu HTML
 # --------------------------------------------------------------------------- #
 CSS = """
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--muted:#5e6778;--line:#dde1e8;--accent:#1a5fd6;--ok:#137a3a;--warn:#a15c00;--err:#b42318}
-@media (prefers-color-scheme:dark){:root{--bg:#12151b;--card:#1b2029;--fg:#e7eaf0;--muted:#9aa3b2;--line:#2c3340;--accent:#6ea0ff;--ok:#4cc27a;--warn:#f0a43c;--err:#ff6b5e}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-main{max-width:760px;margin:0 auto;padding:24px 16px 48px}h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:0 0 12px}
-.sub{color:var(--muted);margin:0 0 20px}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin:0 0 16px}
-label{display:block;font-weight:600;margin:10px 0 4px}input[type=text],input[type=password]{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg);font:inherit}
-button,.btn{display:inline-block;margin-top:12px;padding:9px 16px;border:0;border-radius:7px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
-button.secondary{background:transparent;color:var(--err);border:1px solid var(--line)}code{background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:1px 6px;word-break:break-all}
-.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}.msg{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:6px;margin:0 0 16px}
-.acct{border-top:1px solid var(--line);margin-top:14px;padding-top:12px}.acct p{margin:0}summary{cursor:pointer;font-weight:600}
-.msg.err{border-color:var(--err)}ul{margin:6px 0 0;padding-left:20px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+:root{color-scheme:light dark;--bg:#ecf1f2;--panel:#fff;--sunk:#f4f7f8;--ink:#13212a;--soft:#53656e;--line:#d5dee1;--accent:#0a6b66;--on:#fff;--ok:#146c45;--warn:#875100;--err:#b0261d}
+@media (prefers-color-scheme:dark){:root{--bg:#0c1316;--panel:#141d21;--sunk:#0e1619;--ink:#e5edef;--soft:#94a6ad;--line:#27363c;--accent:#62cdc1;--on:#06211e;--ok:#62d29b;--warn:#edb556;--err:#ff8f82}}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:20px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1080px;margin:0 auto;padding:40px 24px 80px}
+h1{font-size:34px;line-height:1.15;letter-spacing:-.025em;font-weight:680;margin:0;text-wrap:balance}
+h2{font-size:20px;line-height:1.3;letter-spacing:-.01em;font-weight:650;margin:0}h3{font-size:16px;font-weight:650;margin:0}
+p{margin:0;max-width:68ch}a{color:var(--accent);text-underline-offset:3px}ol,ul{margin:0;padding-left:22px}li+li{margin-top:6px}
+.sub,.soft{color:var(--soft)}.sub{margin-top:10px}.small{font-size:14px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
+.top{display:flex;justify-content:space-between;align-items:flex-end;gap:24px;flex-wrap:wrap;margin-bottom:32px}
+.who{font-size:14px;color:var(--soft);text-align:right;overflow-wrap:anywhere}.who b{display:block;color:var(--ink);font-weight:600}
+.layout{display:grid;grid-template-columns:212px minmax(0,1fr);gap:40px;align-items:start}
+nav{position:sticky;top:24px}nav ol{list-style:none;padding:0;border-left:2px solid var(--line)}nav li+li{margin:0}
+nav a{display:block;padding:9px 0 9px 16px;margin-left:-2px;border-left:2px solid transparent;color:var(--ink);text-decoration:none;font-weight:550;line-height:1.3}
+nav a:hover{border-color:var(--accent);color:var(--accent)}nav small{display:block;font-size:13px;font-weight:400}
+.stack{display:grid;gap:20px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:26px 28px;display:grid;gap:18px;min-width:0}
+.card>*{min-width:0}.head{display:flex;justify-content:space-between;align-items:center;gap:8px 16px;flex-wrap:wrap}
+.state{font-size:14px;font-weight:600}.state span::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:7px}
+.list{border-top:1px solid var(--line)}.acct{border-bottom:1px solid var(--line);padding:16px 0;display:grid;gap:10px}
+.list>.acct:last-child{border-bottom:0;padding-bottom:0}
+.line{display:flex;justify-content:space-between;align-items:center;gap:10px 20px;flex-wrap:wrap}.line>div:first-child{min-width:0;flex:1 1 260px;overflow-wrap:anywhere}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+form{display:grid;gap:16px;margin:0}.row form,.line form{display:block}.fields{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
+label{display:block;font-weight:600;font-size:14px;margin:0 0 6px}label.check{display:flex;gap:9px;align-items:center;font-weight:400;margin:0}
+input[type=text],input[type=password]{width:100%;height:44px;padding:0 13px;border:1px solid var(--line);border-radius:9px;background:var(--sunk);color:var(--ink);font:inherit}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent);margin:0}input::placeholder{color:var(--soft);opacity:.85}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 18px;border:1px solid transparent;border-radius:9px;background:var(--accent);color:var(--on);font:inherit;font-weight:600;cursor:pointer;text-decoration:none;justify-self:start;white-space:nowrap}
+button:hover,.btn:hover{filter:brightness(1.08)}
+button.quiet,.btn.quiet{background:transparent;color:var(--ink);border-color:var(--line)}button.secondary{background:transparent;color:var(--err);border-color:var(--line)}
+button.quiet:hover,.btn.quiet:hover,button.secondary:hover{filter:none;background:var(--sunk);border-color:currentColor}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+code{font:.9em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.copyline{display:flex;gap:10px;align-items:stretch}.copyline code{flex:1;min-width:0;display:flex;align-items:center;min-height:44px;padding:8px 13px;background:var(--sunk);border:1px solid var(--line);border-radius:9px;user-select:all}
+.copy{display:none}.js .copy{display:inline-flex}
+details>summary{cursor:pointer;font-weight:600;color:var(--accent);width:fit-content;padding:4px 0}details[open]>summary{margin-bottom:14px}details>*+*{margin-top:12px}
+.msg{background:var(--panel);border:1px solid var(--ok);border-radius:12px;padding:16px 20px;margin-bottom:24px;overflow-wrap:anywhere}.msg.err{border-color:var(--err);color:var(--err)}
+@media (max-width:820px){main{padding:24px 16px 56px}h1{font-size:28px}.top{margin-bottom:24px}.who{text-align:left}.layout{grid-template-columns:minmax(0,1fr);gap:20px}nav{position:static}nav ol{border:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:0 16px}nav a{margin:0;padding:8px 0;border-left:0;border-top:1px solid var(--line)}.card{padding:20px 18px}}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 """
+# Seul script de la page, autorisé par son empreinte dans la CSP : les boutons « Copier ».
+JS = """document.documentElement.classList.add("js");addEventListener("click",e=>{const b=e.target.closest(".copy");if(b)navigator.clipboard.writeText(b.dataset.copy).then(()=>{b.textContent="Copié";setTimeout(()=>{b.textContent="Copier"},1800)})})"""
+CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + base64.b64encode(hashlib.sha256(JS.encode()).digest()).decode()
+       + "'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'")
 
 
 def esc(value) -> str:
@@ -378,8 +504,17 @@ def esc(value) -> str:
 def page(title: str, body: str) -> bytes:
     doc = f"""<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
-<title>{esc(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"""
+<title>{esc(title)}</title><style>{CSS}</style></head><body><main>{body}</main><script>{JS}</script></body></html>"""
     return doc.encode()
+
+
+def copyline(value: str) -> str:
+    return f"""<div class="copyline"><code>{esc(value)}</code><button class="quiet copy" type="button" data-copy="{esc(value)}">Copier</button></div>"""
+
+
+def section(anchor: str, title: str, state: str, body: str) -> str:
+    return f"""<section class="card" id="{anchor}"><div class="head"><h2>{title}</h2><div class="state">{state}</div></div>
+{body}</section>"""
 
 
 # --------------------------------------------------------------------------- #
@@ -444,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", CSP)
         for key, value in (headers or {}).items():
             if isinstance(value, list):
                 for item in value:
@@ -564,6 +699,7 @@ class Handler(BaseHTTPRequestHandler):
             "/setup/google-disconnect": self.disconnect_google,
             "/setup/google-ads": self.save_ads,
             "/setup/google-ads-disable": self.disable_ads,
+            "/setup/tunnel-routes": self.save_tunnel_routes,
         }
         handler = routes.get(path)
         if not handler:
@@ -590,121 +726,155 @@ class Handler(BaseHTTPRequestHandler):
         known = accounts(cfg)
         budget = ads_budget(cfg)
 
-        parts = [
-            "<h1>mcp-seo-geo-stack – configuration</h1>",
-            f"<p class='sub'>Connecté via Cloudflare Access en tant que <b>{esc(self._access_email() or 'inconnu (Access désactivé)')}</b>.</p>",
-        ]
-        if params.get("msg"):
-            parts.append(f"<div class='msg'>{esc(params['msg']).replace(chr(10), '<br>')}</div>")
-        if params.get("err"):
-            parts.append(f"<div class='msg err'>{esc(params['err']).replace(chr(10), '<br>')}</div>")
+        def warn(text: str) -> str:
+            return f"<span class='warn'>{text}</span>"
 
-        # 1. Client OAuth
-        status = f"<span class='ok'>configuré</span> (<code>{esc(client_id[:12])}…</code>)" if client_id else "<span class='warn'>à renseigner</span>"
-        parts.append(f"""<section class="card"><h2>1. Client OAuth Google – {status}</h2>
-<p>Dans Google Cloud Console → <i>APIs &amp; Services → Credentials</i>, créez un « ID client OAuth » de type <b>Application Web</b> avec cet URI de redirection autorisé :</p>
-<p><code>{esc(redirect_uri)}</code></p>
-<form method="post" action="/setup/google-client">{hidden}
-<label for="cid">ID client</label><input id="cid" type="text" name="client_id" value="{esc(client_id)}" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" required>
-<label for="cs">Code secret du client</label><input id="cs" type="password" name="client_secret" placeholder="{'•••••• (laisser vide pour conserver)' if client_id else 'GOCSPX-…'}" autocomplete="off">
-<button type="submit">Enregistrer</button></form></section>""")
+        def ok(text: str) -> str:
+            return f"<span class='ok'>{text}</span>"
 
-        # 2. Comptes Google
         def scope_warning(granted: list[str]) -> str:
             missing = missing_scopes(granted)
             return f"<p class='warn'>Autorisations manquantes : {esc(', '.join(missing))}. Reconnectez-vous en cochant toutes les cases.</p>" if missing else ""
 
-        if connected:
-            title = "<span class='ok'>connecté</span>"
-            body = f"""<p>Compte : <b>{esc(cfg.get('google_account', '?'))}</b> · depuis le {esc(cfg.get('connected_at', '?'))}</p>{scope_warning(cfg.get('granted_scopes', []))}
-<div class="row"><a class="btn" href="/setup/login">Reconnecter</a>
-<form method="post" action="/setup/google-disconnect">{hidden}<button class="secondary" type="submit">Déconnecter et révoquer</button></form></div>"""
+        steps = []  # (ancre, nom court, état, titre, corps)
+
+        # 1. Client OAuth
+        form = f"""<form method="post" action="/setup/google-client">{hidden}
+<div class="fields"><div><label for="cid">ID client</label><input id="cid" type="text" name="client_id" value="{esc(client_id)}" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" required></div>
+<div><label for="cs">Code secret du client</label><input id="cs" type="password" name="client_secret" placeholder="{'•••••• (laisser vide pour conserver)' if client_id else 'GOCSPX-…'}" autocomplete="off"></div></div>
+<button type="submit">Enregistrer</button></form>"""
+        guide = f"""<p>Dans Google Cloud Console → <i>APIs &amp; Services → Credentials</i>, créez un « ID client OAuth » de type <b>Application Web</b> avec cet URI de redirection autorisé :</p>
+{copyline(redirect_uri)}"""
+        if client_id:
+            body = f"""<p class="soft">Client <code>{esc(client_id.removesuffix('.apps.googleusercontent.com'))}</code>, utilisé par tous vos comptes Google.</p>
+<details><summary>Modifier le client</summary>{guide}{form}</details>"""
         else:
-            title = "<span class='warn'>non connecté</span>"
+            body = guide + form
+        steps.append(("oauth", "Client OAuth", ok("configuré") if client_id else warn("à renseigner"), "1. Client OAuth Google", body))
+
+        # 2. Comptes Google
+        can_add = owner_linked(cfg)
+        body = ""
+        if connected:
+            state = ok("connecté")
+            rows = f"""<div class="acct"><div class="line"><div><h3>{esc(cfg.get('google_account', '?'))}</h3><p class="soft small">Compte principal, connecté depuis le {esc(cfg.get('connected_at', '?'))}</p></div>
+<div class="row"><a class="btn quiet" href="/setup/login">Reconnecter</a>
+<form method="post" action="/setup/google-disconnect">{hidden}<button class="secondary" type="submit">Déconnecter et révoquer</button></form></div></div>{scope_warning(cfg.get('granted_scopes', []))}</div>"""
+        else:
+            state = warn("non connecté")
             action = "<a class='btn' href='/setup/login'>Se connecter avec Google</a>" if client_id else "<p class='warn'>Renseignez d'abord le client OAuth (étape 1).</p>"
             body = f"""<p>Un seul consentement pour Search Console (<code>webmasters.readonly</code>) et Analytics (<code>analytics.readonly</code>){'' if budget is None else ', plus Google Ads (<code>adwords</code>)'}.</p>{action}"""
-        can_add = bool(client_id) and owner_linked(cfg)
+            rows = ""
         for acc in known["google"][1:]:
             meta = acc["meta"]
             if acc["present"]:
-                state = f"<span class='ok'>connecté</span> depuis le {esc(meta.get('connected_at', '?'))}"
-                warn = scope_warning(meta.get("granted_scopes", []))
+                since, alert = f"connecté depuis le {esc(meta.get('connected_at', '?'))}", scope_warning(meta.get("granted_scopes", []))
             else:
-                state, warn = "<span class='warn'>à reconnecter</span>", ""
-            again = f"""<form method="post" action="/setup/google-add">{hidden}<input type="hidden" name="email" value="{esc(meta.get('email', ''))}"><button type="submit">Reconnecter</button></form>""" if can_add else ""
-            body += f"""<div class="acct"><p>Compte supplémentaire : <b>{esc(acc['label'])}</b> · {state}</p>{warn}<div class="row">{again}
-<form method="post" action="/setup/google-disconnect">{hidden}<input type="hidden" name="id" value="{esc(acc['id'])}"><button class="secondary" type="submit">{'Déconnecter et révoquer' if acc['present'] else 'Retirer'}</button></form></div></div>"""
+                since, alert = warn("à reconnecter"), ""
+            again = f"""<form method="post" action="/setup/google-add">{hidden}<input type="hidden" name="email" value="{esc(meta.get('email', ''))}"><button class="quiet" type="submit">Reconnecter</button></form>""" if can_add else ""
+            rows += f"""<div class="acct"><div class="line"><div><h3>{esc(acc['label'])}</h3><p class="soft small">Compte supplémentaire, {since}</p></div>
+<div class="row">{again}<form method="post" action="/setup/google-disconnect">{hidden}<input type="hidden" name="id" value="{esc(acc['id'])}"><button class="secondary" type="submit">{'Déconnecter et révoquer' if acc['present'] else 'Retirer'}</button></form></div></div>{alert}</div>"""
+        if rows:
+            body += f"""<div class="list">{rows}</div>"""
         if can_add:
-            body += f"""<div class="acct"><p>Un autre compte Google (client, second compte) peut être lié à cette instance. Vous seul y accédez.</p>
+            body += f"""<div class="line"><div><p class="soft">Vous pouvez lier d'autres comptes Google, par exemple celui d'un client. Vous seul y accédez.</p></div>
 <form method="post" action="/setup/google-add">{hidden}<button type="submit">Ajouter un compte Google</button></form></div>"""
         elif known["google"][1:]:
             body += "<p class='warn'>Reconnectez d'abord le compte principal pour ajouter ou reconnecter un autre compte.</p>"
-        parts.append(f"""<section class="card"><h2>2. Compte Google – {title}</h2>
-{body}</section>""")
+        steps.append(("google", "Comptes Google", state, "2. Comptes Google", body))
 
         # 3. Clés Bing
-        bstatus = f"<span class='ok'>enregistrée</span> (…{esc(bkey[-4:])})" if bkey else "<span class='warn'>non renseignée</span>"
-        body = f"""<p>Bing Webmaster Tools → <i>Paramètres → Accès API → Clé API</i>.</p>
-<form method="post" action="/setup/bing">{hidden}
-<label for="bk">Clé API</label><input id="bk" type="password" name="bing_api_key" autocomplete="off" placeholder="{'•••••• (laisser vide pour conserver)' if bkey else ''}">
-<label for="bl">Libellé (facultatif)</label><input id="bl" type="text" name="label" maxlength="{LABEL_MAX}" value="{esc(cfg.get('bing_label', ''))}" placeholder="{esc(known['bing'][0]['label'])}" autocomplete="off">
-<label><input type="checkbox" name="delete" value="1"> Supprimer la clé enregistrée</label>
+        form = f"""<form method="post" action="/setup/bing">{hidden}
+<div class="fields"><div><label for="bk">Clé API</label><input id="bk" type="password" name="bing_api_key" autocomplete="off" placeholder="{'•••••• (laisser vide pour conserver)' if bkey else ''}"></div>
+<div><label for="bl">Libellé (facultatif)</label><input id="bl" type="text" name="label" maxlength="{LABEL_MAX}" value="{esc(cfg.get('bing_label', ''))}" placeholder="{esc(known['bing'][0]['label'])}" autocomplete="off"></div></div>
+{'<label class="check"><input type="checkbox" name="delete" value="1"> Supprimer la clé enregistrée</label>' if bkey else ''}
 <button type="submit">Enregistrer</button></form>"""
+        where = "<p>La clé se trouve dans Bing Webmaster Tools → <i>Paramètres → Accès API → Clé API</i>.</p>"
+        rows = f"""<div class="acct"><div><h3>{esc(known['bing'][0]['label'])}</h3><p class="soft small">Clé principale, se termine par {esc(bkey[-4:])}</p></div>
+<details><summary>Modifier ou supprimer</summary>{form}</details></div>""" if bkey else ""
         for acc in known["bing"][1:]:
-            tail = f"…{esc(bing_key(bing_path(acc['id']))[-4:])}" if acc["present"] else "<span class='warn'>clé absente</span>"
-            body += f"""<div class="acct"><p>Clé supplémentaire : <b>{esc(acc['label'])}</b> ({tail})</p>
-<form method="post" action="/setup/bing">{hidden}<input type="hidden" name="id" value="{esc(acc['id'])}">
-<label for="l-{esc(acc['id'])}">Libellé</label><input id="l-{esc(acc['id'])}" type="text" name="label" maxlength="{LABEL_MAX}" value="{esc(acc['label'])}" autocomplete="off">
-<div class="row"><button type="submit">Renommer</button><button class="secondary" type="submit" name="delete" value="1">Supprimer</button></div></form></div>"""
+            tail = f"se termine par {esc(bing_key(bing_path(acc['id']))[-4:])}" if acc["present"] else warn("clé absente")
+            rows += f"""<div class="acct"><div><h3>{esc(acc['label'])}</h3><p class="soft small">Clé supplémentaire, {tail}</p></div>
+<details><summary>Modifier ou supprimer</summary><form method="post" action="/setup/bing">{hidden}<input type="hidden" name="id" value="{esc(acc['id'])}">
+<div><label for="l-{esc(acc['id'])}">Libellé</label><input id="l-{esc(acc['id'])}" type="text" name="label" maxlength="{LABEL_MAX}" value="{esc(acc['label'])}" autocomplete="off"></div>
+<div class="row"><button type="submit">Renommer</button><button class="secondary" type="submit" name="delete" value="1">Supprimer la clé</button></div></form></details></div>"""
+        body = ("" if bkey else where + form) + (f"""<div class="list">{rows}</div>""" if rows else "")
         if any(acc["present"] for acc in known["bing"]):
-            body += f"""<details class="acct"><summary>Ajouter une autre clé Bing</summary>
+            body += f"""<details><summary>Ajouter une autre clé Bing</summary>{where if bkey else ''}
 <form method="post" action="/setup/bing-add">{hidden}
-<label for="abk">Clé API</label><input id="abk" type="password" name="bing_api_key" autocomplete="off" required>
-<label for="abl">Libellé (facultatif)</label><input id="abl" type="text" name="label" maxlength="{LABEL_MAX}" placeholder="ex. Client X" autocomplete="off">
+<div class="fields"><div><label for="abk">Clé API</label><input id="abk" type="password" name="bing_api_key" autocomplete="off" required></div>
+<div><label for="abl">Libellé (facultatif)</label><input id="abl" type="text" name="label" maxlength="{LABEL_MAX}" placeholder="ex. Client X" autocomplete="off"></div></div>
 <button type="submit">Ajouter la clé</button></form></details>"""
-        parts.append(f"""<section class="card"><h2>3. Clé API Bing Webmaster – {bstatus}</h2>
-{body}</section>""")
+        steps.append(("bing", "Clés Bing", ok("enregistrée") if bkey else warn("non renseignée"), "3. Clés Bing Webmaster", body))
 
         # 4. Google Ads
+        ads_granted = [acc for acc in known["google"] if acc["present"] and SCOPE_ADS in acc["meta"].get("granted_scopes", [])]
         if owner_linked(cfg) or budget is not None:
-            field = f"""<label for="ab">Budget quotidien maximal par campagne</label><input id="ab" type="text" inputmode="decimal" name="max_daily_budget" value="{esc(format_budget(BUDGET_DEFAULT if budget is None else budget))}" autocomplete="off" required>
-<p class="sub">Dans la devise du compte Google Ads, de {BUDGET_MIN} à {BUDGET_MAX}.</p>"""
-            body = """<p>Permet à Claude de lire <b>et de modifier</b> vos campagnes Google Ads. Chaque changement est d'abord présenté en aperçu, les nouvelles campagnes sont créées en pause et tout budget quotidien supérieur au maximum est refusé (budget total : maximum multiplié par la durée de la campagne).</p>"""
-            body += """<details><summary>À faire une fois chez Google, dans le projet du client OAuth (étape 1)</summary>
+            field = f"""<div><label for="ab">Budget quotidien maximal par campagne</label><input id="ab" type="text" inputmode="decimal" name="max_daily_budget" value="{esc(format_budget(BUDGET_DEFAULT if budget is None else budget))}" autocomplete="off" required>
+<p class="soft small">Dans la devise du compte Google Ads, de {BUDGET_MIN} à {BUDGET_MAX}. Un budget total est comparé à ce maximum multiplié par la durée de la campagne.</p></div>"""
+            body = "<p>Claude peut lire <b>et modifier</b> vos campagnes. Chaque changement est d'abord présenté en aperçu, les nouvelles campagnes sont créées en pause et tout budget au-dessus de votre maximum est refusé.</p>"
+            google_side = """<details><summary>À faire une fois chez Google, dans le projet du client OAuth (étape 1)</summary>
 <ol><li>Activez l'<a href="https://console.cloud.google.com/apis/library/googleads.googleapis.com" target="_blank" rel="noopener">API Google Ads</a>.</li>
-<li>Demandez l'accès <b>Explorer</b> ou <b>Basic</b> sur la <a href="https://console.cloud.google.com/google/ads-apis/overview" target="_blank" rel="noopener">page Google Ads API du projet</a> : l'accès Test ne lit que des comptes de test.</li></ol></details>"""
+<li>Demandez l'accès <b>Explorer</b> ou <b>Basic</b> sur la <a href="https://console.cloud.google.com/google/ads-apis/overview" target="_blank" rel="noopener">page Google Ads API du projet</a>, avec un compte propriétaire du projet. L'accès Test ne lit que des comptes de test.</li></ol></details>"""
             if budget is None:
-                title = "désactivé"
-                body += f"""<form method="post" action="/setup/google-ads">{hidden}{field}<button type="submit">Activer Google Ads</button></form>"""
+                state = "<span class='soft'>désactivé</span>"
+                body += f"""<form method="post" action="/setup/google-ads">{hidden}{field}<button type="submit">Activer Google Ads</button></form>{google_side}"""
             else:
-                title = "<span class='ok'>activé</span>"
-                body += f"""<p>Maximum actuel : <b>{esc(format_budget(budget))}</b> par jour et par campagne.</p>
-<form method="post" action="/setup/google-ads">{hidden}{field}<button type="submit">Modifier le maximum</button></form>"""
+                state = ok("activé")
+                body += f"""<div class="line"><div><p>Maximum actuel : <b>{esc(format_budget(budget))}</b> par jour et par campagne.</p></div>
+<form method="post" action="/setup/google-ads-disable">{hidden}<button class="secondary" type="submit">Désactiver</button></form></div>
+<details><summary>Changer le maximum</summary><form method="post" action="/setup/google-ads">{hidden}{field}<button type="submit">Modifier le maximum</button></form></details>
+{google_side}<div class="list">"""
                 for acc in known["google"]:
                     if not acc["present"]:
-                        state = "<span class='warn'>à reconnecter</span> (étape 2)"
-                    elif SCOPE_ADS in acc["meta"].get("granted_scopes", []):
-                        state = "<span class='ok'>autorisation Google Ads accordée</span>"
+                        access = warn("à reconnecter") + " (étape 2)"
+                    elif acc in ads_granted:
+                        access = ok("autorisation Google Ads accordée")
                     elif acc["id"] == "primary":
-                        state = "<span class='warn'>autorisation Google Ads manquante. Cliquez sur « Reconnecter » (étape 2) en cochant toutes les cases.</span>"
+                        access = warn("autorisation Google Ads manquante. Cliquez sur « Reconnecter » (étape 2) en cochant toutes les cases.")
                     else:
-                        state = "sans autorisation Google Ads. Rien à faire si ce compte ne sert pas à Google Ads ; sinon, cliquez sur « Reconnecter » (étape 2) en cochant toutes les cases."
-                    body += f"""<div class="acct"><p><b>{esc(acc['label'])}</b> · {state}</p></div>"""
-                body += f"""<form method="post" action="/setup/google-ads-disable">{hidden}<button class="secondary" type="submit">Désactiver</button></form>"""
-            parts.append(f"""<section class="card"><h2>4. Google Ads (facultatif) – {title}</h2>
-{body}</section>""")
+                        access = "sans autorisation Google Ads. Rien à faire si ce compte ne sert pas à Google Ads ; sinon, cliquez sur « Reconnecter » (étape 2) en cochant toutes les cases."
+                    body += f"""<div class="acct"><div><h3>{esc(acc['label'])}</h3><p class="soft small">{access}</p></div></div>"""
+                body += "</div>"
+        else:
+            state = "<span class='soft'>désactivé</span>"
+            body = "<p class='soft'>Pour que Claude gère vos campagnes, reliez d'abord votre compte Google principal (étape 2).</p>"
+        steps.append(("ads", "Google Ads", state, "4. Google Ads (facultatif)", body))
 
         # 5. Connecteurs
-        ads_state = "" if budget is not None else " · <span class='warn'>activez d'abord Google Ads (étape 4)</span>"
-        parts.append(f"""<section class="card"><h2>5. Connecteurs Claude</h2>
-<p>Réglages Claude → <i>Connecteurs</i> → <i>Ajouter un connecteur personnalisé</i> :</p>
-<ul><li>Search Console + Bing : <code>{esc(base)}/gsc-bing/mcp</code></li>
-<li>Google Analytics 4 : <code>{esc(base)}/ga4/mcp</code></li>
-<li>Google Ads : <code>{esc(base)}/google-ads/mcp</code>{ads_state}</li></ul>
-<p>Google Ads : le tunnel Cloudflare doit aussi avoir une route <code>^/google-ads/</code> vers <code>http://gate:8080</code>, comme les deux autres.</p>
-<p class="sub">Ou une seule URL via un portail MCP Cloudflare (voir le README). Les services redémarrent automatiquement après chaque modification ici.</p></section>""")
+        ads_state = ok("compte relié") if budget is not None and ads_granted else warn("compte à reconnecter (étape 2)") if budget is not None else warn("activez d'abord Google Ads (étape 4)")
+        connectors = [
+            ("Search Console + Bing", "gsc-bing", ok("compte relié") if connected or bkey else warn("reliez d'abord un compte (étape 2 ou 3)")),
+            ("Google Analytics 4", "ga4", ok("compte relié") if connected else warn("reliez d'abord un compte (étape 2)")),
+            ("Google Ads", "google-ads", ads_state),
+        ]
+        ready = sum(state.startswith("<span class='ok'") for _, _, state in connectors)
+        rows = "".join(f"""<div class="acct"><div class="head"><h3>{name}</h3><div class="state">{state}</div></div>{copyline(f'{base}/{path}/mcp')}</div>""" for name, path, state in connectors)
+        host = base.split("//", 1)[1].split(":")[0].lower()
+        routes = cfg.get("tunnel_routes") or {}
+        checked = f"<p class='ok'>Routes en place, vérifiées le {esc(routes.get('at', '?'))}.</p>" if routes.get("host") == host and not routes.get("elsewhere") else ""
+        manual = f"""<p>Dans Cloudflare → <i>Networking → Tunnels</i> → votre tunnel → <i>Routes</i>, chaque connecteur a besoin d'une route sur <code>{esc(host)}</code> vers <code>{GATE_SERVICE}</code>, placée avant une éventuelle route sans chemin :</p>
+<ul>{''.join(f'<li><code>^/{prefix}/</code></li>' for prefix in GATE_PREFIXES)}</ul>"""
+        automatic = f"""<p class="soft">Créez un <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">jeton API Cloudflare</a> personnalisé avec une seule autorisation : <b>Compte → Cloudflare Tunnel → Modifier</b>. Seules les routes absentes sont ajoutées. Le jeton sert une fois et n'est pas enregistré.</p>
+<form method="post" action="/setup/tunnel-routes">{hidden}<div><label for="cft">Jeton API Cloudflare</label><input id="cft" type="password" name="cloudflare_token" autocomplete="off" required></div>
+<button type="submit">Ajouter les routes</button></form>
+<details><summary>Le faire à la main</summary>{manual}</details>""" if tunnel_ids() else manual
+        if checked:
+            automatic = f"<details><summary>Vérifier de nouveau</summary>{automatic}</details>"
+        body = f"""<p>Dans Claude → <i>Réglages → Connecteurs → Ajouter un connecteur personnalisé</i>, ajoutez l'adresse de chaque service voulu.</p>
+<div class="list">{rows}</div>
+<div class="list"><div class="acct"><h3>Routes du tunnel Cloudflare</h3>{checked}{automatic}</div></div>
+<p class="soft small">Les services redémarrent d'eux-mêmes après chaque modification faite sur cette page.</p>"""
+        steps.append(("connecteurs", "Connecteurs", (ok if ready else warn)(f"{ready} sur {len(connectors)} relié{'s' if ready > 1 else ''}"), "5. Connecteurs Claude", body))
 
-        self._send(200, page("mcp-seo-geo-stack – configuration", "".join(parts)), {"Set-Cookie": self._set_cookie("setup_csrf", csrf, "Strict")})
+        flash = "".join(f"<div class='msg{extra}' role='{role}'>{esc(params[key]).replace(chr(10), '<br>')}</div>"
+                        for key, extra, role in (("msg", "", "status"), ("err", " err", "alert")) if params.get(key))
+        nav = "".join(f"""<li><a href="#{anchor}">{name}<small>{state}</small></a></li>""" for anchor, name, state, _, _ in steps)
+        content = f"""<header class="top"><div><h1>Vos données SEO dans Claude</h1><p class="sub">Reliez vos comptes, puis copiez les adresses des connecteurs.</p></div>
+<div class="who">Connecté via Cloudflare Access<b>{esc(self._access_email() or 'inconnu (Access désactivé)')}</b></div></header>{flash}
+<div class="layout"><nav aria-label="Étapes"><ol>{nav}</ol></nav><div class="stack">{''.join(section(anchor, title, state, body) for anchor, _, state, title, body in steps)}</div></div>"""
+
+        self._send(200, page("mcp-seo-geo-stack – configuration", content), {"Set-Cookie": self._set_cookie("setup_csrf", csrf, "Strict")})
 
     # ---- actions -------------------------------------------------------- #
     def save_google_client(self, form: dict):
@@ -918,6 +1088,24 @@ class Handler(BaseHTTPRequestHandler):
             bump_version()
         # Google ne retire pas une seule autorisation : le jeton déjà accordé la garde.
         self._flash_redirect("Google Ads désactivé. L'autorisation déjà accordée reste enregistrée chez Google : pour la retirer aussi, utilisez « Déconnecter et révoquer » puis reconnectez le compte.")
+
+    def save_tunnel_routes(self, form: dict):
+        """Ajoute au tunnel les routes manquantes. Le jeton API n'est ni enregistré ni journalisé."""
+        token, host = form.get("cloudflare_token", "").strip(), (self._host() or "").split(":")[0].lower()
+        if not CF_TOKEN_RE.fullmatch(token):
+            return self._flash_redirect("Ce n'est pas un jeton API Cloudflare. Rien n'a été modifié.", error=True)
+        try:
+            added, elsewhere = add_tunnel_routes(host, token)
+        except TunnelError as exc:
+            return self._flash_redirect(str(exc), error=True)
+        with self._owned() as cfg:
+            cfg["tunnel_routes"] = {"host": host, "at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), "elsewhere": elsewhere}
+            save_setup(cfg)
+        lines = [f"Routes ajoutées au tunnel pour {host} : {', '.join(added)}." if added else f"Aucune route à ajouter au tunnel pour {host}."]
+        if elsewhere:
+            lines.append(f"Laissées telles quelles, car dirigées vers un autre service : {', '.join(elsewhere)}.")
+        lines.append("Le jeton n'a pas été enregistré : vous pouvez le supprimer chez Cloudflare.")
+        self._flash_redirect("\n".join(lines))
 
     def _label_refused(self, form: dict, key: str = "") -> bool:
         """Refuse un libellé qui ressemble à une clé, sans jamais le répéter (page, URL, journaux)."""
