@@ -49,7 +49,7 @@ volume ads-log (/var/log/google-ads): changes.jsonl (log of Google Ads changes)
 
 | Service | What it does |
 |---|---|
-| `setup` | Configuration page and web OAuth flow, with Google redirecting to `https://<domain>/setup/callback`. Writes credentials to the volume. Python, standard library only. |
+| `setup` | Configuration page and web OAuth flow, with Google redirecting to `https://<domain>/setup/callback`. Writes credentials to the volume. Can add missing routes to the tunnel. Python, standard library only. |
 | `gate` | The only way to the MCP servers. Verifies the Cloudflare Access JWT on every request, lets through only the owner (the first Google account linked in `/setup`), then streams the request to `gsc-bing`, `ga4` or `google-ads`. Python, standard library only. |
 | `gsc-bing` | The npm package [`search-console-mcp`](https://www.npmjs.com/package/search-console-mcp) (Google Search Console + Bing Webmaster Tools), exposed as Streamable HTTP by `mux`, the in-repo multiplexer (`services/mux`). |
 | `ga4` | Google's official GA4 MCP server, the PyPI package [`analytics-mcp`](https://pypi.org/project/analytics-mcp/), exposed as Streamable HTTP by `mux`. |
@@ -129,6 +129,10 @@ In **Cloudflare One / Zero Trust → Networks → Tunnels**:
 | `seo.example.com` | `^/google-ads/` (only if you use Google Ads) | `http://gate:8080` |
 
 Optional, recommended: in each route's settings, under *Access*, enable **Protect with Access** (`originRequest.access.required`) with your team name and the application AUD. `cloudflared` then rejects requests without a valid Access token before they even reach the containers.
+
+#### Routes added by /setup
+
+Once `/setup` is reachable, its section 5 can add the other routes for you, for example the Google Ads one. Create a custom [Cloudflare API token](https://dash.cloudflare.com/profile/api-tokens) with the single permission **Account → Cloudflare Tunnel → Edit**, paste it and click **Ajouter les routes**. Existing routes do not change, and new ones copy their Access protection. The token is used once and is not stored: delete it at Cloudflare afterwards, because it gives access to every tunnel in the account.
 
 ### 3. Cloudflare Access (Managed OAuth + DCR)
 
@@ -260,7 +264,7 @@ The `google-ads` service lets Claude read and change your Google Ads campaigns. 
 | Explorer | yes | 2,880 | no |
 | Basic (after Google's brand verification) | yes | 15,000 | yes |
 
-4. Add the `^/google-ads/` route to the [Cloudflare Tunnel](#2-cloudflare-tunnel).
+4. Add the `^/google-ads/` route to the Cloudflare Tunnel: on `/setup`, section 5, with a [Cloudflare API token](#routes-added-by-setup), or [by hand](#2-cloudflare-tunnel).
 5. On `/setup`, section 4, choose the maximum daily budget per campaign and click **Activer Google Ads**.
 6. In section 2, click **Reconnecter** for each Google account used for Google Ads, and tick every box. Section 4 then shows which accounts have the permission.
 7. Add the Google Ads connector [in Claude](#6-add-the-custom-connector-in-claude).
@@ -405,7 +409,7 @@ docker run --rm -v mcp-seo-geo-stack_seo-data:/data:ro -v "$PWD":/out alpine tar
 |---|---|
 | `502` on `/gsc-bing/mcp` or `/ga4/mcp` | The service is waiting for configuration. Complete `/setup`, then check `docker compose logs gsc-bing ga4`. |
 | `502` on `/google-ads/mcp` | Google Ads is not enabled on `/setup` (section 4), or the service is failing: check `docker compose logs google-ads`. |
-| `404` on `/google-ads/mcp` | The tunnel has no `^/google-ads/` route (see [step 2](#2-cloudflare-tunnel)). |
+| `404` on `/google-ads/mcp` | The tunnel has no `^/google-ads/` route (see [Routes added by /setup](#routes-added-by-setup)). |
 | "the Google Ads permission was not granted" | On `/setup`, click **Reconnecter** for that account and tick every box. |
 | "only has Test access to the Google Ads API" | Apply for Explorer or Basic access (see [Enable it](#enable-it)). |
 | "the Google Ads API is not enabled" | Enable it in the Google Cloud project of the OAuth client. |
