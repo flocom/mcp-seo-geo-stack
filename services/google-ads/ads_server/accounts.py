@@ -135,6 +135,8 @@ class Directory:
 
     def listing(self) -> tuple[list[AdsAccount], list[dict[str, str]]]:
         self._refresh(self._max_age)
+        if self._errors:
+            self._refresh(self._min_interval)  # réparé depuis chez Google ou sur /setup ?
         return sorted(self._accounts.values(), key=lambda a: (a.name.lower(), a.customer_id)), list(self._errors)
 
     def find(self, customer_id: object) -> AdsAccount:
@@ -152,9 +154,6 @@ class Directory:
     def only(self) -> AdsAccount:
         """Le compte à utiliser quand l'appel n'en nomme aucun : seulement s'il n'y a pas de doute."""
         accounts, errors = self.listing()
-        if errors and not accounts:
-            self._refresh(self._min_interval)  # panne passée ?
-            accounts, errors = self.listing()
         usable = [a for a in accounts if not a.manager]
         if len(usable) == 1:
             return usable[0]

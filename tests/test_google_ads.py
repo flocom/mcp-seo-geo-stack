@@ -357,6 +357,14 @@ async def main():
         broken.add("client")
         check("known accounts kept during an outage", "3333333333" in {a.customer_id for a in fresh.listing()[0]})
         broken.clear()
+        reads = []
+        repaired = accounts.Directory(lambda: accounts.read_logins(DATA)[:1], lambda login: (reads.append(1), ([], ["down"] if len(reads) == 1 else []))[1], min_interval=0.2)
+        early = [repaired.listing()[1], repaired.listing()[1]]
+        check("a problem is not read again at once", all(early) and len(reads) == 1, (early, reads))
+        time.sleep(0.25)
+        check("a problem fixed since is seen without waiting 15 minutes", not repaired.listing()[1] and len(reads) == 2, reads)
+        repaired.listing()
+        check("without a problem the list is kept", len(reads) == 2, reads)
         hung["client"] = threading.Event()
         slow = threading.Thread(target=fresh.listing)
         slow.start()
