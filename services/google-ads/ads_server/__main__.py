@@ -195,6 +195,9 @@ def setup() -> None:
         Returns customer_id, name, currency, time zone, whether it is a manager account (no campaigns of
         its own), the Google account that opens it, the daily budget maximum of this server, and the
         connection problems found. Start here, then pass customer_id to the other tools.
+        Accounts that are not active are listed last, with their status: CANCELED, SUSPENDED, CLOSED,
+        NOT_ENABLED (closed, canceled or never finished: Google refuses any access, even to the name) or
+        INVITATION_PENDING (the client has not accepted the request of the manager account yet).
 
         Args:
             search: Only accounts whose name or number contains this text.
