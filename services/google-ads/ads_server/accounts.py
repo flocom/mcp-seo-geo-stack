@@ -19,9 +19,17 @@ from typing import Any, Callable
 
 HIERARCHY = (
     "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, "
-    "customer_client.time_zone, customer_client.manager, customer_client.test_account, customer_client.level "
-    "FROM customer_client WHERE customer_client.status = 'ENABLED'"
+    "customer_client.time_zone, customer_client.manager, customer_client.test_account, customer_client.level, "
+    "customer_client.status FROM customer_client"
 )
+# Un client rattaché à un MCC peut manquer dans customer_client.
+LINKS = ("SELECT customer_client_link.client_customer, customer_client_link.status FROM customer_client_link "
+         "WHERE customer_client_link.status IN ('ACTIVE', 'PENDING')")
+CUSTOMER = ("SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.time_zone, "
+            "customer.manager, customer.test_account, customer.status FROM customer")
+NOT_ENABLED = "NOT_ENABLED"  # Google refuse toute lecture : compte fermé, annulé, ou jamais terminé
+PENDING = "INVITATION_PENDING"  # le client n'a pas encore accepté la demande du MCC
+NO_ACCESS = (NOT_ENABLED, PENDING)
 TIMEOUT = 20  # secondes, par requête de lecture des comptes
 SETUP_HINT = "Open the /setup page of this server, Google Ads section, and reconnect the account with every box ticked."
 
@@ -49,10 +57,11 @@ class AdsAccount:
     manager: bool = False
     test: bool = False
     level: int = 0
+    status: str = "ENABLED"  # ou CANCELED, SUSPENDED, CLOSED (Google), NOT_ENABLED et PENDING (ci-dessus)
 
     def public(self) -> dict[str, Any]:
         shown = {"customer_id": self.customer_id, "name": self.name, "currency": self.currency,
-                 "time_zone": self.time_zone, "manager": self.manager, "google_account": self.login.label}
+                 "time_zone": self.time_zone, "manager": self.manager, "google_account": self.login.label, "status": self.status}
         if self.login_customer_id != self.customer_id:
             shown["through_manager"] = self.login_customer_id
         if self.test:
@@ -115,8 +124,8 @@ class Directory:
                 errors += [{"google_account": login.label, "error": problem} for problem in problems]
                 for account in found:
                     known = accounts.get(account.customer_id)
-                    # L'accès le plus direct ; à égalité, la première connexion.
-                    if known is None or account.level < known.level:
+                    # Un accès qui fonctionne, puis le plus direct ; à égalité, la première connexion.
+                    if known is None or (account.status in NO_ACCESS, account.level) < (known.status in NO_ACCESS, known.level):
                         accounts[account.customer_id] = account
             if errors:  # une lecture ratée ne fait pas oublier les comptes déjà connus de cette connexion
                 failed, present = {e["google_account"] for e in errors}, {login.label for login in logins}
@@ -137,7 +146,7 @@ class Directory:
         self._refresh(self._max_age)
         if self._errors:
             self._refresh(self._min_interval)  # réparé depuis chez Google ou sur /setup ?
-        return sorted(self._accounts.values(), key=lambda a: (a.name.lower(), a.customer_id)), list(self._errors)
+        return sorted(self._accounts.values(), key=lambda a: (a.status != "ENABLED", a.name.lower(), a.customer_id)), list(self._errors)
 
     def find(self, customer_id: object) -> AdsAccount:
         wanted = normalize(customer_id)
@@ -145,6 +154,12 @@ class Directory:
         if wanted not in self._accounts:
             self._refresh(self._min_interval)  # compte ajouté depuis
         account = self._accounts.get(wanted)
+        if account and account.status == NOT_ENABLED:
+            raise AccountError(f"The Google Ads account {wanted} is closed, canceled or was never finished: Google refuses any access to it. "
+                               f"Its owner ({account.login.label}) can check it at https://ads.google.com.")
+        if account and account.status == PENDING:
+            raise AccountError(f"The Google Ads account {wanted} has not accepted the link request of the manager account "
+                               f"{account.login_customer_id} yet. Its owner must accept it at https://ads.google.com.")
         if account:
             return account
         problems = "".join(f" {e['google_account']}: {e['error']}" for e in self._errors)
@@ -154,7 +169,7 @@ class Directory:
     def only(self) -> AdsAccount:
         """Le compte à utiliser quand l'appel n'en nomme aucun : seulement s'il n'y a pas de doute."""
         accounts, errors = self.listing()
-        usable = [a for a in accounts if not a.manager]
+        usable = [a for a in accounts if not a.manager and a.status == "ENABLED"]
         if len(usable) == 1:
             return usable[0]
         if not usable:
@@ -188,23 +203,59 @@ def explain(exc: Exception) -> str:
 
 
 def explore(login: Login, client_for: Callable[[Login, str], Any]) -> tuple[list[AdsAccount], list[str]]:
-    """Tous les comptes actifs d'une connexion : ceux ouverts directement, et ce qu'administrent les MCC."""
+    """Tous les comptes d'une connexion, même fermés : ceux ouverts directement, et ce qu'administrent les MCC."""
+    from google.ads.googleads.v25.enums.types.customer_status import CustomerStatusEnum
+    from google.ads.googleads.v25.enums.types.manager_link_status import ManagerLinkStatusEnum
+
     names = client_for(login, "").get_service("CustomerService").list_accessible_customers(timeout=TIMEOUT).resource_names
     roots = [name.split("/", 1)[1] for name in names]
 
-    def below(root: str) -> tuple[list[AdsAccount], str]:
+    def search(root: str, customer_id: str, query: str) -> list[Any]:
+        return list(client_for(login, root).get_service("GoogleAdsService").search(customer_id=customer_id, query=query, timeout=TIMEOUT))
+
+    def account(root: str, c: Any, level: int) -> AdsAccount:
+        return AdsAccount(str(c.id), login, root, c.descriptive_name, c.currency_code, c.time_zone, bool(c.manager),
+                          bool(c.test_account), level, CustomerStatusEnum.CustomerStatus(c.status).name)
+
+    def linked(root: str, customer_id: str) -> tuple[list[AdsAccount], list[str]]:
+        """Un client rattaché que la hiérarchie ne donne pas : lu directement."""
         try:
-            rows = client_for(login, root).get_service("GoogleAdsService").search(customer_id=root, query=HIERARCHY, timeout=TIMEOUT)
-            clients = [row.customer_client for row in rows]
+            return [account(root, row.customer, 1) for row in search(root, customer_id, CUSTOMER)], []
         except Exception as exc:  # noqa: BLE001
             reason = explain(exc)
-            # Compte fermé, ou jamais terminé : rien à signaler à chaque liste.
-            return [], "" if "CUSTOMER_NOT_ENABLED" in reason else f"account {root}: {reason}"
-        return [AdsAccount(str(c.id), login, root, c.descriptive_name, c.currency_code, c.time_zone,
-                           bool(c.manager), bool(c.test_account), int(c.level)) for c in clients], ""
+            if "CUSTOMER_NOT_ENABLED" in reason:
+                return [AdsAccount(customer_id, login, root, level=1, status=NOT_ENABLED)], []
+            return [], [f"account {customer_id}: {reason}"]
+
+    def below(root: str) -> tuple[list[AdsAccount], list[str]]:
+        try:
+            clients = [row.customer_client for row in search(root, root, HIERARCHY)]
+        except Exception as exc:  # noqa: BLE001
+            reason = explain(exc)
+            if "CUSTOMER_NOT_ENABLED" in reason:
+                return [AdsAccount(root, login, root, status=NOT_ENABLED)], []
+            return [], [f"account {root}: {reason}"]
+        found, problems = [account(root, c, int(c.level)) for c in clients], []
+        if any(a.manager and a.customer_id == root for a in found):
+            try:
+                links = [row.customer_client_link for row in search(root, root, LINKS)]
+            except Exception as exc:  # noqa: BLE001
+                return found, [f"clients of the manager account {root}: {explain(exc)}"]
+            known = {a.customer_id for a in found}
+            for link in links:
+                client = link.client_customer.rsplit("/", 1)[-1]
+                if client in known:
+                    continue
+                known.add(client)
+                if ManagerLinkStatusEnum.ManagerLinkStatus(link.status).name == "PENDING":
+                    found.append(AdsAccount(client, login, root, level=1, status=PENDING))
+                else:
+                    more, trouble = linked(root, client)
+                    found, problems = found + more, problems + trouble
+        return found, problems
 
     if not roots:
         return [], ["this Google account has no Google Ads account."]
     with ThreadPoolExecutor(max_workers=min(8, len(roots))) as pool:
         answers = list(pool.map(below, roots))
-    return [a for found, _ in answers for a in found], [problem for _, problem in answers if problem]
+    return [a for found, _ in answers for a in found], [problem for _, problems in answers for problem in problems]

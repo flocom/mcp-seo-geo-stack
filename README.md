@@ -300,7 +300,7 @@ docker compose exec google-ads cat /var/log/google-ads/changes.jsonl
 
 ### Several Google Ads accounts
 
-`list_accounts` lists the Google Ads accounts of every linked Google account, including those under manager accounts (MCC). The other tools take a `customer_id`, and the server picks the Google sign-in and the manager account that open it. `customer_id` is optional only when there is a single account.
+`list_accounts` lists the Google Ads accounts of every linked Google account, including those under manager accounts (MCC). Closed, canceled or suspended accounts and invitations not accepted yet come last, with their `status`. The other tools take a `customer_id`, and the server picks the Google sign-in and the manager account that open it. `customer_id` is optional only when there is a single account.
 
 ### Settings
 

@@ -62,10 +62,13 @@ def check(name, cond, detail=""):
 
 # --- Fake Google Ads -----------------------------------------------------------------------------
 
-ACCESS = {"owner": ["1111111111", "9999999999"], "client": ["3333333333", "8888888888", "7777777777"]}
+ACCESS = {"owner": ["1111111111", "9999999999"], "client": ["3333333333", "8888888888", "7777777777", "6666666666"]}
+STATUS = {"4444444444": "CANCELED", "6666666666": "CLOSED"}  # the others are ENABLED
+LINKED = {"9999999999": [("2222222222", "ACTIVE"), ("1212121212", "ACTIVE"), ("1313131313", "ACTIVE"), ("1414141414", "PENDING")]}
 BELOW = {  # root: (id, name, manager, level)
     "1111111111": [("1111111111", "Boutique", False, 0)],
-    "9999999999": [("9999999999", "Agence", True, 0), ("2222222222", "Client Lyon", False, 1)],
+    "9999999999": [("9999999999", "Agence", True, 0), ("2222222222", "Client Lyon", False, 1), ("4444444444", "Ancien client", False, 1),
+                   ("6666666666", "Aussi fermé", False, 1)],
     "3333333333": [("3333333333", "Hôtel", False, 0)],
     "8888888888": [("8888888888", "Autre MCC", True, 0), ("1111111111", "Boutique", False, 1)],
 }
@@ -113,11 +116,18 @@ def on_list_accessible_customers(who, login, request, **_):
 
 def on_search(who, login, request, customer_id="", query="", **_):
     customer_id, query = customer_id or request.customer_id, query or request.query
-    if "FROM customer_client" in query:
-        if customer_id == "7777777777":
+    if query.endswith("FROM customer_client"):
+        if customer_id in ("7777777777", "6666666666"):
             raise RuntimeError("[authorization_error=CUSTOMER_NOT_ENABLED] closed account")
-        return [S.GoogleAdsRow(customer_client={"id": int(i), "descriptive_name": n, "manager": m, "level": level, "currency_code": "EUR"})
+        return [S.GoogleAdsRow(customer_client={"id": int(i), "descriptive_name": n, "manager": m, "level": level, "currency_code": "EUR",
+                                                  "status": STATUS.get(i, "ENABLED")})
                 for i, n, m, level in BELOW[customer_id]]
+    if "FROM customer_client_link" in query:
+        return [S.GoogleAdsRow(customer_client_link={"client_customer": f"customers/{i}", "status": s}) for i, s in LINKED.get(customer_id, [])]
+    if query.endswith("FROM customer"):
+        if customer_id == "1313131313":
+            raise RuntimeError("[authorization_error=CUSTOMER_NOT_ENABLED] closed account")
+        return [S.GoogleAdsRow(customer={"id": int(customer_id), "descriptive_name": "Client oublié", "currency_code": "EUR", "status": "ENABLED"})]
     if "FROM recommendation " in query:
         return [S.GoogleAdsRow(recommendation={"resource_name": n, "type_": t}) for n, t in recommendations.items() if n in query]
     if "FROM campaign" in query:
@@ -212,8 +222,18 @@ async def main():
         listed = await call("list_accounts")
         by_id = {a["customer_id"]: a for a in listed["accounts"]}
         check("accounts of every sign-in, manager accounts included",
-              set(by_id) == {"1111111111", "2222222222", "3333333333", "8888888888", "9999999999"} and listed["max_daily_budget"] == 20.5, listed)
-        check("closed account ignored, no problem reported", "problems" not in listed, listed)
+              {i for i, a in by_id.items() if a["status"] == "ENABLED"} == {"1111111111", "1212121212", "2222222222", "3333333333", "8888888888", "9999999999"} and listed["max_daily_budget"] == 20.5, listed)
+        check("inactive accounts listed last with their status, no problem reported", "problems" not in listed and listed["total"] == 11
+              and {a["customer_id"]: a["status"] for a in listed["accounts"][6:]} == {"4444444444": "CANCELED", "6666666666": "CLOSED", "7777777777": "NOT_ENABLED",
+                                                                                        "1313131313": "NOT_ENABLED", "1414141414": "INVITATION_PENDING"}, listed)
+        check("a closed account keeps the name its manager knows", by_id["6666666666"]["name"] == "Aussi fermé", by_id["6666666666"])
+        calls.clear()
+        closed = await call("run_gaql", customer_id="7777777777", query="SELECT campaign.id FROM campaign")
+        check("closed account explained, nothing sent", "closed" in closed.get("error", "") and not calls, (closed, calls))
+        check("client missing from the hierarchy found through its link", by_id["1212121212"]["name"] == "Client oublié" and by_id["1212121212"]["through_manager"] == "9999999999", by_id["1212121212"])
+        check("pending invitation explained", "accept" in (await call("run_gaql", customer_id="1414141414", query="SELECT campaign.id FROM campaign")).get("error", ""))
+        lone = accounts.Directory(lambda: accounts.read_logins(DATA)[:1], lambda login: ([a for a in accounts.explore(login, server.client_for)[0] if a.customer_id not in ("1111111111", "1212121212")], []))
+        check("closed accounts do not make customer_id required", lone.only().customer_id == "2222222222")
         check("direct access preferred to a manager", by_id["1111111111"]["google_account"] == "owner@example.com"
               and "through_manager" not in by_id["1111111111"], by_id["1111111111"])
         check("manager named for a managed account", by_id["2222222222"].get("through_manager") == "9999999999", by_id["2222222222"])
@@ -350,7 +370,7 @@ async def main():
         broken.add("client")
         fresh = accounts.Directory(lambda: accounts.read_logins(DATA), lambda login: accounts.explore(login, server.client_for), max_age=0)
         found, problems = fresh.listing()
-        check("the other sign-in still works", {a.customer_id for a in found} == {"1111111111", "2222222222", "9999999999"}, found)
+        check("the other sign-in still works", {a.customer_id for a in found} == {"1111111111", "2222222222", "9999999999", "4444444444", "6666666666", "1212121212", "1313131313", "1414141414"}, found)
         check("the problem names the account and /setup", problems and problems[0]["google_account"] == "client@example.com" and "/setup" in problems[0]["error"], problems)
         broken.clear()
         fresh.listing()
